@@ -569,7 +569,7 @@ if(KPXC_FEATURE_YUBIBLOB)
     # again: drop it, so that a new libyubiblob (a new Nix store path) is
     # the one linked, as its header is the one compiled with.
     unset(pkgcfg_lib_YUBIBLOB_yubiblob CACHE)
-    pkg_check_modules(YUBIBLOB REQUIRED IMPORTED_TARGET yubiblob>=0.5)
+    pkg_check_modules(YUBIBLOB REQUIRED IMPORTED_TARGET yubiblob>=0.6)
     message(STATUS "Using libyubiblob ${YUBIBLOB_VERSION}")
 endif()
 

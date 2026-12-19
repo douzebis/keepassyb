@@ -401,7 +401,13 @@ namespace
                 *handle = *known;
                 return DeviceStorage::Ok;
             }
-            auto status = check(yubiblob_open(serial.toUInt(), YUBIBLOB_OPEN_SNAPSHOT, handle), error);
+            // The serial as text: a YubiKey's number or an eToken's printed
+            // serial (libyubiblob 0.6, yb spec 0054).
+            const auto text = serial.toUtf8();
+            auto status = check(yubiblob_open_serial(serial.isEmpty() ? nullptr : text.constData(),
+                                                     YUBIBLOB_OPEN_SNAPSHOT,
+                                                     handle),
+                                error);
             if (status == DeviceStorage::Ok) {
                 yubiblob_set_touch_callback(*handle, &YubiblobBackend::touched, this);
                 yubiblob_set_touched_callback(*handle, &YubiblobBackend::touchOver, this);

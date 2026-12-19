@@ -16,8 +16,10 @@ Everything else is KeePassXC.  The design of each change is in yb's specs
 - **The GUI:** Open and Save As offer the YubiKey's vaults next to a file
   ("A file…" first); a new database can be saved to the YubiKey.
   `keepassyb-cli` opens `yubikey:` locations too.
-- **The build:** `KPXC_FEATURE_YUBIBLOB` (on), libyubiblob 0.5 or later
-  through pkg-config.
+- **The build:** `KPXC_FEATURE_YUBIBLOB` (on), libyubiblob 0.6 or later
+  through pkg-config.  Sessions open by the serial as text
+  (`yubiblob_open_serial`), so `yubikey:<serial>/…` locations also name a
+  Thales eToken Fusion by its printed serial (yb 0.8, spec 0054).
 - *Why:* yb keeps blobs in the YubiKey's PIV objects, and replaces them
   safely: an interrupted save keeps the previous version (yb invariant
   0001).  (Specs 0030, 0046.)
