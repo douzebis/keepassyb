@@ -36,7 +36,7 @@ repository), cited below.
 
 ## A vault unlocked by the security key
 
-In a quantum-safe store (yb's current mechanism; not on Windows yet), a vault may be unlocked by
+In a yb store (not a legacy store, which used ECDH; not on Windows yet), a vault may be unlocked by
 the security key alone instead of a master password.  (Spec 0056 S3-S6.)
 
 - **What is stored:** its KeePass key is a standard KeePassXC key file
@@ -45,7 +45,7 @@ the security key alone instead of a master password.  (Spec 0056 S3-S6.)
   FIDO2 PIN and a touch read it); the vault `<vault>.kdbx` is stored
   *unencrypted* for yb, as KeePass encrypts it with the key file.  A copy
   of the vault opens in any KeePass client with a copy of its key file.
-- **At creation:** with a security key whose store is quantum-safe
+- **At creation:** with a security key whose yb store isn't a legacy one
   connected, the new database wizard's credentials page first asks "How
   will this vault be unlocked?": "With eToken Fusion 433RFL61" (one
   choice per such key, the first preselected) or "With a master password"
@@ -87,7 +87,7 @@ the security key alone instead of a master password.  (Spec 0056 S3-S6.)
   password instead" (the vault is saved with the password, then
   `<vault>.keyx` deleted; a vault the key file no longer opens is unlocked
   with its master password).  For a master-password vault in a
-  quantum-safe store: "Unlock with this security key instead".  Each
+  store (not a legacy one): "Unlock with this security key instead".  Each
   action saves the vault at once.
 - **Vault lists** show `*.kdbx` blobs only; `DeviceStorage::removeVault`
   removes a vault, then its key file.
@@ -104,11 +104,11 @@ the security key alone instead of a master password.  (Spec 0056 S3-S6.)
   vault an older version stored encrypted is rewritten unencrypted, and
   the user told.
 - **The PIN only to write:** a legacy store's vault opens without the PIN
-  (its signature is checked); in a quantum-safe store, a KDBX 4 vault
+  (its signature is checked); in a store (not a legacy one), a KDBX 4 vault
   opens without the PIN or a touch, as KDBX 4 checks its own integrity
   (an HMAC per block, keyed by the master key).  A KDBX 3.1 vault, whose
   own check is weaker, gets the device's full check.
-- **A locked security key:** a vault in a quantum-safe store can still be read with
+- **A locked security key:** a vault in a store (not a legacy one) can still be read with
   its checksum only, after the user agrees; saving then needs a file.
 - **The PIN** is asked at the first operation that needs it, kept until
   the vault is locked.

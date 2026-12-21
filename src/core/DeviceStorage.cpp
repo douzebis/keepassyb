@@ -1183,8 +1183,8 @@ bool DeviceStorage::readKeyFileImpl(const QString& location, const QString& name
     // Used only encrypted, in a post-quantum store: otherwise anyone holding
     // the device could read it, now or with a future quantum computer.
     if (!canUseKeyFileImpl(location) || !info.encrypted) {
-        *error = tr("%1 on the security key is not used: a key file is kept only encrypted, in a quantum-safe "
-                    "store.")
+        *error = tr("%1 on the security key is not used: a key file is kept only encrypted, in a store "
+                    "(not a legacy store).")
                      .arg(name);
         op.outcome("not used: unencrypted, or a legacy store");
         return false;
@@ -1594,7 +1594,7 @@ bool DeviceStorage::protectWithKeyFile(const QSharedPointer<Database>& db, const
         return false;
     }
     if (!canUseKeyFile(location)) {
-        *error = tr("Only a vault in a quantum-safe store (not a legacy one) can be unlocked by the security key.");
+        *error = tr("Only a vault in a store (not a legacy store) can be unlocked by the security key.");
         return false;
     }
     QByteArray keyFile;
@@ -1649,7 +1649,7 @@ bool DeviceStorage::storeKeyFile(const QString& location, const QByteArray& keyF
         return false;
     }
     if (!canUseKeyFile(location)) {
-        *error = tr("Only a vault in a quantum-safe store (not a legacy one) can be unlocked by the security key.");
+        *error = tr("Only a vault in a store (not a legacy store) can be unlocked by the security key.");
         return false;
     }
     // The key file first, so that the vault never exists on the device
