@@ -100,7 +100,7 @@ public:
                 const QString& backupFilePath = QString(),
                 QString* error = nullptr);
     bool extract(QByteArray&, QString* error = nullptr);
-    /// KeePassYB, a vault on the YubiKey: its content is the same as when
+    /// KeePassYB, a vault on a security key: its content is the same as when
     /// it was last read or saved, leaving out what changes without a data
     /// change (yb spec 0047 S2's unchanged-content check).
     bool deviceContentUnchanged();

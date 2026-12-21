@@ -58,10 +58,7 @@ DatabaseOpenWidget::DatabaseOpenWidget(QWidget* parent)
 
     m_ui->messageWidget->setHidden(true);
 
-    m_rememberPassword =
-        new QCheckBox(tr("Remember the master password on this YubiKey (the FIDO2 PIN and a touch replace it)"), this);
-    m_rememberPassword->setVisible(false);
-    m_ui->verticalLayout_2->insertWidget(1, m_rememberPassword);
+    m_passwordLabelText = m_ui->passwordLabel->text();
 
     m_hideTimer.setInterval(clearFormsDelay);
     m_hideTimer.setSingleShot(true);
@@ -96,6 +93,8 @@ DatabaseOpenWidget::DatabaseOpenWidget(QWidget* parent)
         bool state = !text.isEmpty();
         m_ui->addKeyFileLinkLabel->setVisible(!state);
         m_ui->selectKeyFileComponent->setVisible(state);
+        // A key file chosen here (a recovery copy) unlocks as in KeePassXC.
+        updatePasswordLabel();
     });
     connect(m_ui->useHardwareKeyCheckBox, &QCheckBox::toggled, m_ui->hardwareKeyCombo, &QComboBox::setEnabled);
 
@@ -250,38 +249,40 @@ void DatabaseOpenWidget::load(const QString& filename)
 
     m_filename = filename;
 
-    // Read public headers.  A vault on the YubiKey: the YubiKey as it is
+    // Read public headers.  A vault on a security key: the device as it is
     // now, read once, which serves the dialog and the unlock (yb spec 0050
     // S1).
-    QString serial, blob;
-    if (DeviceStorage::parse(m_filename, &serial, &blob)) {
-        DeviceStorage::instance()->refresh(serial);
+    QString device, blob;
+    if (DeviceStorage::parse(m_filename, &device, &blob)) {
+        DeviceStorage::instance()->refresh(device);
     }
     QString error;
     m_db.reset(new Database());
     m_db->open(m_filename, nullptr, &error);
 
-    m_ui->fileNameLabel->setRawText(m_filename);
+    // A vault on a security key names its device (yb spec 0056 S2).
+    m_ui->fileNameLabel->setRawText(
+        DeviceStorage::isDeviceLocation(m_filename) ? DeviceStorage::describeLocation(m_filename) : m_filename);
 
-    // The master password of a vault on a YubiKey may be stored there:
-    // used only if encrypted, in a post-quantum store (KeePassYB).
-    m_rememberPassword->setChecked(false);
-    m_rememberPassword->setVisible(false);
     if (DeviceStorage::isDeviceLocation(m_filename)) {
-        // One YubiKey query for all of it (yb spec 0047 S2).
-        const auto status = DeviceStorage::instance()->passwordStatus(m_filename);
-        if (status.used) {
+        // One query for all of it, from the snapshot (yb spec 0047 S2).
+        const auto status = DeviceStorage::instance()->vaultStatus(m_filename);
+        // Its key file kept on the security key: the FIDO2 PIN and one touch
+        // unlock it (yb spec 0056 S4).
+        setKeyFileOnDevice(status.keyFile);
+        if (status.keyFile) {
             m_ui->messageWidget->showMessage(
-                tr("The master password is stored on the YubiKey: leave the password empty and click Unlock."),
+                tr("%1 is unlocked by the security key: enter its FIDO2 PIN, click Unlock, then touch it.")
+                    .arg(DeviceStorage::describeLocation(m_filename).toHtmlEscaped()),
                 MessageWidget::Information);
-        } else {
-            m_rememberPassword->setVisible(status.canRemember);
-            offerToDeleteIgnoredPassword(status.ignoredReason);
+        }
+        if (status.obsoletePassword) {
+            offerToDeleteObsoletePassword();
         }
     }
 
     // Set the public name if defined
-    auto label = tr("Unlock KeePassXC Database");
+    auto label = tr("Unlock KeePassYB Database");
     if (!m_db->publicName().isEmpty()) {
         label.append(QString(": %1").arg(m_db->publicName()));
     }
@@ -329,6 +330,7 @@ void DatabaseOpenWidget::clearForms()
     m_ui->hardwareKeyCombo->clear();
     toggleHardwareKeyComponent(false);
     toggleQuickUnlockScreen();
+    setKeyFileOnDevice(false);
 
     m_db.reset(new Database(m_filename));
 }
@@ -357,33 +359,61 @@ void DatabaseOpenWidget::enterKey(const QString& pw, const QString& keyFile)
 }
 
 /**
- * A master password stored on the YubiKey but not used (unencrypted, or in
- * a legacy store): say why, and offer to delete it, once per vault and
- * session (KeePassYB).
+ * A `<vault>.passwd` of an earlier KeePassYB (yb spec 0046 S3, withdrawn):
+ * never read; say so once, and offer to delete it (yb spec 0056 S6).
  */
-void DatabaseOpenWidget::offerToDeleteIgnoredPassword(const QString& reason)
+void DatabaseOpenWidget::offerToDeleteObsoletePassword()
 {
-    static QSet<QString> asked;
-    auto* storage = DeviceStorage::instance();
-    if (reason.isEmpty() || asked.contains(m_filename)) {
+    QString device, blob;
+    if (!DeviceStorage::parse(m_filename, &device, &blob)) {
         return;
     }
-    asked.insert(m_filename);
-    const auto answer = MessageBox::question(this,
-                                             tr("Stored master password not used"),
-                                             tr("%1<br><br>Delete it from the YubiKey?").arg(reason.toHtmlEscaped()),
-                                             MessageBox::Delete | MessageBox::Cancel,
-                                             MessageBox::Cancel);
+    const auto passwd = (blob.endsWith(".kdbx") ? blob.chopped(5) : blob) + ".passwd";
+    const auto answer =
+        MessageBox::question(this,
+                             tr("Stored master password no longer used"),
+                             tr("%1 (a stored master password from an earlier KeePassYB) is no longer used. "
+                                "Delete it?")
+                                 .arg(passwd.toHtmlEscaped()),
+                             MessageBox::Delete | MessageBox::Cancel,
+                             MessageBox::Cancel);
     if (answer != MessageBox::Delete) {
         return;
     }
     QString error;
-    if (storage->removePassword(m_filename, &error)) {
-        m_ui->messageWidget->showMessage(tr("The stored master password was deleted from the YubiKey."),
-                                         MessageWidget::Information);
+    if (DeviceStorage::instance()->removeObsoletePassword(m_filename, &error)) {
+        m_ui->messageWidget->showMessage(
+            tr("%1 was deleted from %2.").arg(passwd.toHtmlEscaped(), DeviceStorage::deviceName(device)),
+            MessageWidget::Information);
     } else {
         m_ui->messageWidget->showMessage(error, MessageWidget::Error);
     }
+}
+
+void DatabaseOpenWidget::setKeyFileOnDevice(bool on)
+{
+    m_keyFileOnDevice = on;
+    updatePasswordLabel();
+}
+
+/// The password field takes the FIDO2 PIN for a vault unlocked by the
+/// security key, unless a key file (a recovery copy) is chosen.
+void DatabaseOpenWidget::updatePasswordLabel()
+{
+    QString device, blob;
+    if (m_keyFileOnDevice && m_ui->keyFileLineEdit->text().isEmpty()
+        && DeviceStorage::parse(m_filename, &device, &blob)) {
+        m_ui->passwordLabel->setText(tr("FIDO2 PIN of %1:").arg(DeviceStorage::deviceName(device)));
+        m_ui->editPassword->setAccessibleName(tr("FIDO2 PIN field"));
+    } else {
+        m_ui->passwordLabel->setText(m_passwordLabelText);
+        m_ui->editPassword->setAccessibleName(tr("Password field"));
+    }
+}
+
+bool DatabaseOpenWidget::unlocksBySecurityKey()
+{
+    return m_keyFileOnDevice && m_ui->keyFileLineEdit->text().isEmpty() && !isOnQuickUnlockScreen();
 }
 
 void DatabaseOpenWidget::openDatabase()
@@ -397,28 +427,46 @@ void DatabaseOpenWidget::openDatabase()
     m_ui->messageWidget->hide();
     QCoreApplication::processEvents();
 
-    // A vault on a YubiKey may have its master password stored there
-    // (<vault>.passwd): with no password and no key file entered, use it.
-    if (DeviceStorage::isDeviceLocation(m_filename) && m_ui->editPassword->text().isEmpty()
-        && m_ui->keyFileLineEdit->text().isEmpty()) {
-        QString stored, deviceError;
-        if (!DeviceStorage::instance()->readPassword(m_filename, &stored, &deviceError)) {
-            m_ui->messageWidget->showMessage(deviceError, MessageWidget::Error);
+    QSharedPointer<CompositeKey> databaseKey;
+    QString error;
+    bool ok = false;
+    if (unlocksBySecurityKey()) {
+        // The key file kept on the security key: the FIDO2 PIN (typed in
+        // the password field, or asked) and one touch (yb spec 0056 S4).
+        QString device, blob;
+        DeviceStorage::parse(m_filename, &device, &blob);
+        if (!m_ui->editPassword->text().isEmpty()) {
+            DeviceStorage::instance()->setPin(device, m_ui->editPassword->text());
+        }
+        bool rejected = false;
+        auto opened = DeviceStorage::instance()->openWithKeyFile(m_filename, &error, &rejected);
+        if (!opened) {
+            // The key file does not open it (switched back to a master
+            // password, interrupted): its master password does.
+            if (rejected) {
+                setKeyFileOnDevice(false);
+            }
+            setUserInteractionLock(false);
+            m_ui->messageWidget->showMessage(error, MessageWidget::MessageType::Error);
+            m_ui->editPassword->setText("");
+            m_ui->editPassword->setFocus();
+            return;
+        }
+        m_db = opened;
+        ok = true;
+        // Unlocking again takes the PIN and a touch, as opening does: no
+        // Quick Unlock.
+        blockQuickUnlock = true;
+    } else {
+        databaseKey = buildDatabaseKey();
+        if (!databaseKey) {
             setUserInteractionLock(false);
             return;
         }
-        m_ui->editPassword->setText(stored);
-    }
 
-    const auto databaseKey = buildDatabaseKey();
-    if (!databaseKey) {
-        setUserInteractionLock(false);
-        return;
+        m_db.reset(new Database());
+        ok = m_db->open(m_filename, databaseKey, &error);
     }
-
-    QString error;
-    m_db.reset(new Database());
-    bool ok = m_db->open(m_filename, databaseKey, &error);
 
     if (ok) {
         // Warn user about minor version mismatch to halt loading if necessary
@@ -427,10 +475,10 @@ void DatabaseOpenWidget::openDatabase()
             msgBox->setIcon(QMessageBox::Warning);
             msgBox->setWindowTitle(tr("Database Version Mismatch"));
             msgBox->setText(tr("The database you are trying to open was most likely\n"
-                               "created by a newer version of KeePassXC.\n\n"
+                               "created by a newer version of KeePassYB.\n\n"
                                "You can try to open it anyway, but it may be incomplete\n"
                                "and saving any changes may incur data loss.\n\n"
-                               "We recommend you update your KeePassXC installation."));
+                               "We recommend you update your KeePassYB installation."));
             auto btn = msgBox->addButton(tr("Open database anyway"), QMessageBox::ButtonRole::AcceptRole);
             msgBox->setDefaultButton(btn);
             msgBox->addButton(QMessageBox::Cancel);
@@ -443,18 +491,6 @@ void DatabaseOpenWidget::openDatabase()
                 m_ui->messageWidget->showMessage(tr("Database unlock canceled."), MessageWidget::MessageType::Error);
                 setUserInteractionLock(false);
                 return;
-            }
-        }
-
-        // Keep the master password on the YubiKey, if asked (password only).
-        if (m_rememberPassword->isVisible() && m_rememberPassword->isChecked() && !m_ui->editPassword->text().isEmpty()
-            && m_ui->keyFileLineEdit->text().isEmpty()) {
-            QString deviceError;
-            if (!DeviceStorage::instance()->storePassword(m_filename, m_ui->editPassword->text(), &deviceError)) {
-                MessageBox::warning(
-                    this,
-                    tr("Master password not kept"),
-                    tr("The master password could not be kept on the YubiKey: %1").arg(deviceError.toHtmlEscaped()));
             }
         }
 
@@ -538,7 +574,7 @@ QSharedPointer<CompositeKey> DatabaseOpenWidget::buildDatabaseKey()
             && !config()->get(Config::Messages_NoLegacyKeyFileWarning).toBool()) {
             QMessageBox legacyWarning;
             legacyWarning.setWindowTitle(tr("Old key file format"));
-            legacyWarning.setText(tr("You are using an old key file format which KeePassXC may<br>"
+            legacyWarning.setText(tr("You are using an old key file format which KeePassYB may<br>"
                                      "stop supporting in the future.<br><br>"
                                      "Please consider generating a new key file by going to:<br>"
                                      "<strong>Database &gt; Database Security &gt; Change Key File.</strong><br>"));
@@ -610,7 +646,7 @@ bool DatabaseOpenWidget::browseKeyFile()
     }
     if (filename.endsWith(".kdbx")
         && MessageBox::warning(this,
-                               tr("KeePassXC database file selected"),
+                               tr("KeePassYB database file selected"),
                                tr("The file you selected looks like a database file.\nA database file is NOT a key "
                                   "file!\n\nAre you sure you want to continue with this file?."),
                                MessageBox::Button::Yes | MessageBox::Button::Cancel,
@@ -628,8 +664,8 @@ void DatabaseOpenWidget::pollHardwareKey(bool manualTrigger, int delay)
     if (m_pollingHardwareKey) {
         return;
     }
-    // A vault on a YubiKey: no automatic scan for challenge-response keys,
-    // which would reach the same, slow YubiKey; the refresh button still
+    // A vault on a security key: no automatic scan for challenge-response keys,
+    // which would reach the same, slow device; the refresh button still
     // scans (yb spec 0047 S5).
     if (!manualTrigger && DeviceStorage::isDeviceLocation(m_filename)) {
         return;

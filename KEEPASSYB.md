@@ -1,77 +1,146 @@
 # What KeePassYB changes in KeePassXC
 
 KeePassYB is KeePassXC 2.8.0-beta1 (branch `keepassyb`) with one addition:
-password databases ("vaults") kept on a YubiKey, through
-[yb](https://github.com/douzebis/yb)'s libyubiblob, instead of in a file.
-Everything else is KeePassXC.  The design of each change is in yb's specs
-(`docs/specs/` in the yb repository), cited below.
+password databases ("vaults") kept on a security key (a YubiKey or a
+Thales eToken Fusion), through [yb](https://github.com/douzebis/yb)'s
+libyubiblob, instead of in a file.  Everything else is KeePassXC.  The
+design of each change is in yb's specs (`docs/specs/` in the yb
+repository), cited below.
 
-## Vaults on a YubiKey
+## Vaults on a security key
 
 - **One entry point:** `DeviceStorage` (`src/core/DeviceStorage.*`).  A
-  vault is named by a location, `yubikey:<serial>/<vault>.kdbx`
-  (`yubikey:/<vault>.kdbx` for the only YubiKey connected), used wherever
-  KeePassXC uses a file path.  Its bytes go between the YubiKey and
-  memory: no copy on disk.
-- **The GUI:** Open and Save As offer the YubiKey's vaults next to a file
-  ("A file…" first); a new database can be saved to the YubiKey.
-  `keepassyb-cli` opens `yubikey:` locations too.
-- **The build:** `KPXC_FEATURE_YUBIBLOB` (on), libyubiblob 0.6 or later
-  through pkg-config.  Sessions open by the serial as text
-  (`yubiblob_open_serial`), so `yubikey:<serial>/…` locations also name a
-  Thales eToken Fusion by its printed serial (yb 0.8, spec 0054).
-- *Why:* yb keeps blobs in the YubiKey's PIV objects, and replaces them
+  vault is named by a location, `yb:<family>/<serial>/<vault>.kdbx`, e.g.
+  `yb:yubikey/32283437/Passwords.kdbx` or
+  `yb:etoken/433RFL61/Passwords.kdbx`, used wherever KeePassXC uses a file
+  path.  The family (`yubikey` or `etoken`, from libyubiblob's
+  `Device.family`) is part of the identity: a YubiKey and an eToken may
+  show the same serial.  Its bytes go between the device and memory: no
+  copy on disk.  (Spec 0056 S1.)
+- **The old `yubikey:` locations** are refused, not migrated: "This
+  location uses the old "yubikey:" form; open the vault again from the
+  security key"; it is removed from the recent files.  (Spec 0056 S1.)
+- **The GUI:** Open and Save As offer each connected security key's vaults
+  next to a file ("A file…" first), each device named by its family and
+  serial, and its label (`YubiKey 32283437`, `eToken Fusion 433RFL61`);
+  generic texts say "security key"; the touch prompt names the device
+  ("Touch your YubiKey…", "Touch the tip of the eToken…"), and so do a
+  vault's tab tooltip, window title and unlock dialog.  `keepassyb-cli`
+  opens `yb:` locations too.  (Spec 0056 S2.)
+- **The build:** `KPXC_FEATURE_YUBIBLOB` (on), libyubiblob 0.7 or later
+  through pkg-config.  Sessions open by `<family>/<serial>`
+  (`yubiblob_open_serial`).
+- *Why:* yb keeps blobs in the device's PIV objects, and replaces them
   safely: an interrupted save keeps the previous version (yb invariant
-  0001).  (Specs 0030, 0046.)
+  0001).  (Specs 0030, 0046, 0054.)
+
+## A vault unlocked by the security key
+
+In a quantum-safe store (yb's current mechanism; not on Windows yet), a vault may be unlocked by
+the security key alone instead of a master password.  (Spec 0056 S3-S6.)
+
+- **What is stored:** its KeePass key is a standard KeePassXC key file
+  (`.keyx`, format 2.0, made by KeePassXC's own FileKey code), its only
+  key; the key file is the blob `<vault>.keyx`, stored *encrypted* (the
+  FIDO2 PIN and a touch read it); the vault `<vault>.kdbx` is stored
+  *unencrypted* for yb, as KeePass encrypts it with the key file.  A copy
+  of the vault opens in any KeePass client with a copy of its key file.
+- **At creation:** with a security key whose store is quantum-safe
+  connected, the new database wizard's credentials page first asks "How
+  will this vault be unlocked?": "With eToken Fusion 433RFL61" (one
+  choice per such key, the first preselected) or "With a master password"
+  (the usual password fields, greyed out until chosen).  With the security
+  key, Done generates the key file (KeePassXC's `.keyx`), which becomes
+  the vault's only key, and asks for a **recovery copy** (a file, or the
+  key shown as 64 hexadecimal digits to write down; going on without one
+  needs "I understand the vault is lost without the security key");
+  without one, the wizard stays open.  The first save then goes straight
+  to that key, with no location question (the vault's name is asked only
+  if taken): `<vault>.keyx` first, encrypted, then the vault, so that a
+  vault never exists on the device without its key.  A key changed in
+  Database settings before that save drops this plan; the security key
+  unplugged makes the save fail, and the vault is not saved to a file
+  instead.
+- **Saving an existing vault to a security key:** Save As asks how it
+  will be unlocked ("With this security key (FIDO2 PIN and a touch)" or
+  "With a master password"); the first replaces the master password with
+  a key file (the user told), with the same recovery copy and write
+  order.  A legacy store offers only the master password.
+- **Opening:** the unlock dialog sees `<vault>.keyx` and asks for the
+  FIDO2 PIN ("FIDO2 PIN of eToken Fusion 433RFL61") in the password
+  field; one touch reads the key file, the vault is read without FIDO2,
+  and opens with the key file.  KeePassXC's key file field still takes a
+  recovery copy.  No Quick Unlock for such a vault: unlocking again takes
+  the PIN and a touch.
+- **Saves take no touch** while the vault is unlocked: sessions are
+  opened with `YUBIBLOB_OPEN_CACHE_MANAGEMENT_KEY`, so the store's
+  management key, unwrapped by the first assertion (opening, or the first
+  write of a master-password vault), is kept by libyubiblob (never by
+  KeePassYB) and still checked against the card before each write.
+  Locking the vault (manually, idle lock, screen lock) or closing it calls
+  `yubiblob_forget_management_key`; quitting closes the sessions.
+- **Database settings, Security:** for a vault unlocked by the security
+  key, "Save a recovery copy of the key file…", "New key file" (the new
+  key file is written as `<vault>.keyx.new`, then the vault re-encrypted
+  with it, then it replaces `<vault>.keyx`: the vault opens at every
+  step, with the pending key file if need be) and "Unlock with a master
+  password instead" (the vault is saved with the password, then
+  `<vault>.keyx` deleted; a vault the key file no longer opens is unlocked
+  with its master password).  For a master-password vault in a
+  quantum-safe store: "Unlock with this security key instead".  Each
+  action saves the vault at once.
+- **Vault lists** show `*.kdbx` blobs only; `DeviceStorage::removeVault`
+  removes a vault, then its key file.
+- **`<vault>.passwd`** (the stored master password of earlier KeePassYB
+  versions, spec 0046 S3) is no longer read or written; the unlock dialog
+  says once per session that it is no longer used, and offers to delete
+  it.
 
 ## What protects a vault
 
 - **Stored unencrypted by yb:** a vault is already encrypted by its
-  master key; encrypting it again with the YubiKey would let a locked
-  YubiKey (blocked PIN, FIDO2 reset) lock the user out of it.  A vault an
-  older version stored encrypted is rewritten unencrypted, and the user
-  told.
+  KeePass key; encrypting it again with the security key would let a
+  locked device (blocked PIN, FIDO2 reset) lock the user out of it.  A
+  vault an older version stored encrypted is rewritten unencrypted, and
+  the user told.
 - **The PIN only to write:** a legacy store's vault opens without the PIN
-  (its signature is checked); in a post-quantum store, a KDBX 4 vault
+  (its signature is checked); in a quantum-safe store, a KDBX 4 vault
   opens without the PIN or a touch, as KDBX 4 checks its own integrity
   (an HMAC per block, keyed by the master key).  A KDBX 3.1 vault, whose
-  own check is weaker, gets the YubiKey's full check.
-- **A locked YubiKey:** a post-quantum vault can still be read with its
-  checksum only, after the user agrees; saving then needs a file.
-- **The stored master password** (`<vault>.passwd`, "Remember the master
-  password on this YubiKey") is used only if encrypted, in a post-quantum
-  store.
+  own check is weaker, gets the device's full check.
+- **A locked security key:** a vault in a quantum-safe store can still be read with
+  its checksum only, after the user agrees; saving then needs a file.
 - **The PIN** is asked at the first operation that needs it, kept until
   the vault is locked.
-- (Specs 0044, 0046, 0047 S4.)
+- (Specs 0044, 0046, 0047 S4, 0056.)
 
 ## A slow device
 
-- **One read to open:** a libyubiblob snapshot session per YubiKey
+- **One read to open:** a libyubiblob snapshot session per device
   answers the listing, the store's kind and reads without the PIN.  It is
-  read again when the "Open from YubiKey" dialog, the unlock dialog and
-  Save As open.  Unlocking reads nothing.  *Why:* each read of the store
-  costs time on the YubiKey.  (Spec 0050 S1.)
-- **Off the GUI thread:** YubiKey operations run on a worker thread, one
+  read again when the "Open" dialog, the unlock dialog and Save As open.
+  Unlocking reads nothing more.  *Why:* each read of the store costs time
+  on the device.  (Spec 0050 S1.)
+- **Off the GUI thread:** device operations run on a worker thread, one
   at a time; the window keeps responding.  (Spec 0047 S2.)
-- **A progress dialog** for slow operations ("Saving … to the
-  YubiKey…"), hidden while a prompt is shown.  When the YubiKey waits for
-  a touch, it says what for ("Touch your YubiKey to save
+- **A progress dialog** for slow operations ("Saving … to the security
+  key…"), hidden while a prompt is shown.  When the device waits for a
+  touch, it says what for, naming the device ("Touch your YubiKey to save
+  Passwords.kdbx.", "Touch the tip of the eToken to unlock
   Passwords.kdbx."), at once; once the touch is over, it says again what
-  the operation does.
-  (Specs 0047 S4, 0051 S5.)
+  the operation does.  (Specs 0047 S4, 0051 S5, 0056 S2.)
 - **No automatic challenge-response scan** in a vault's unlock dialog:
-  it would reach the same YubiKey; the refresh button still scans.
+  it would reach the same device; the refresh button still scans.
   (Spec 0047 S5.)
 - **A log:** `QT_LOGGING_RULES="keepassyb.yubikey=true"` shows each
-  YubiKey operation, its duration, its PIN and touch waits, and why a
-  vault was marked modified.  No PIN, password or content is logged.
+  device operation, its duration, its PIN and touch waits, and why a
+  vault was marked modified.  No PIN, password, key or content is logged.
   (Spec 0047 S1.)
 
 ## Saving
 
 - **Automatically, about 0.25 s after the last request:** a change, the
-  end of a YubiKey operation, or Save; a burst makes one write.  Lock,
+  end of a device operation, or Save; a burst makes one write.  Lock,
   close and exit save at once.  KeePassXC's two auto-save settings apply.
   *Why:* the PIN prompt and the touch then follow the edit that needs
   them.  (Specs 0050 S2, 0051 S1.)
@@ -89,21 +158,21 @@ Everything else is KeePassXC.  The design of each change is in yb's specs
   not tried again until the content changes (no loop of prompts); at
   lock or exit: Retry, Save as a file, Discard (confirmed), Cancel.
   (Specs 0047 S3, 0050 S3.)
-- **Never overwrite another program's change:** the vault on the YubiKey
+- **Never overwrite another program's change:** the vault on the device
   must still be the version the open vault is based on, and must not
   have changed since the snapshot (libyubiblob's `IF_UNCHANGED`, under
   yb's card lock).  Otherwise nothing is written, and KeePassXC's own
   question for a file changed on disk follows: merge then save,
   overwrite, discard, cancel.  (Specs 0048, 0049, 0050 S3.)
 
-## Room on the YubiKey
+## Room on the security key
 
 - **No random padding without KeeShare:** KeePassXC adds 64 to 512 random
   bytes to every save, against a size side channel through KeeShare
   (KeePassXC commit `72fc0069`).  It is kept for a vault with a KeeShare
   group, and left out otherwise: about 10% of a small vault.
-- **No history by default:** a vault first saved to a YubiKey keeps no
-  old versions of its entries; the user is told, and may raise the
+- **No history by default:** a vault first saved to a security key keeps
+  no old versions of its entries; the user is told, and may raise the
   setting (Database settings, History).
 - (Spec 0051.)
 
@@ -130,7 +199,8 @@ Everything else is KeePassXC.  The design of each change is in yb's specs
   `YB_REV`.  KeePassXC's own workflows run only upstream.
 - **CMake** looks for libyubiblob again at each configure, so a build
   directory follows a new libyubiblob.
-- **Tests:** `TestDeviceStorage` and `TestDeviceAutoSave`, on an
-  in-memory YubiKey that follows libyubiblob's contract
-  (`tests/mock/FakeDeviceBackend.h`, a snapshot session); `TestKeePassYB`
-  for the identity.
+- **Tests:** `TestDeviceStorage` and `TestDeviceAutoSave`, on in-memory
+  security keys that follow libyubiblob's contract
+  (`tests/mock/FakeDeviceBackend.h`: devices by family and serial, a
+  snapshot session, FIDO2 assertions counted, the cached management key);
+  `TestKeePassYB` for the identity.

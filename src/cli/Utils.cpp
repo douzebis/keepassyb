@@ -131,6 +131,31 @@ namespace Utils
         auto& err = quiet ? DEVNULL : STDERR;
         auto compositeKey = QSharedPointer<CompositeKey>::create();
 
+        // An old `yubikey:` location: how to open the vault now (yb spec
+        // 0056 S1).
+        if (DeviceStorage::isOldLocation(databaseFilename)) {
+            err << DeviceStorage::oldLocationMessage() << Qt::endl;
+            return {};
+        }
+
+        // A vault unlocked by the security key, no key file given: the key
+        // file kept on the device, read with the FIDO2 PIN and one touch (yb
+        // spec 0056 S4).  One it does not open (switched back to a master
+        // password, interrupted): the master password.
+        if (DeviceStorage::isDeviceLocation(databaseFilename) && keyFilename.isEmpty() && yubiKeySlot.isEmpty()
+            && DeviceStorage::instance()->hasKeyFile(databaseFilename)) {
+            QString error;
+            bool rejected = false;
+            auto db = DeviceStorage::instance()->openWithKeyFile(databaseFilename, &error, &rejected);
+            if (db) {
+                return db;
+            }
+            err << error << Qt::endl;
+            if (!rejected) {
+                return {};
+            }
+        }
+
         // A database on a device has no file to check; reading it reports
         // its own errors.
         QFileInfo dbFileInfo(databaseFilename);
@@ -170,7 +195,7 @@ namespace Utils
             }
 
             if (fileKey->type() != FileKey::KeePass2XMLv2 && fileKey->type() != FileKey::Hashed) {
-                err << QObject::tr("WARNING: You are using an old key file format which KeePassXC may\n"
+                err << QObject::tr("WARNING: You are using an old key file format which KeePassYB may\n"
                                    "stop supporting in the future.\n\n"
                                    "Please consider generating a new key file.")
                     << Qt::endl;

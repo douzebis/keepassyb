@@ -118,9 +118,8 @@ private slots:
 
 private:
     void openDatabaseFile();
-    void openDatabaseFromOtherDevice();
-    void openDeviceVault(const QString& serial, const QString& vault);
-    QSharedPointer<Database> execNewDatabaseWizard();
+    void forgetOldLocation(const QString& location);
+    QSharedPointer<Database> execNewDatabaseWizard(QString* securityKey = nullptr, QByteArray* keyFile = nullptr);
     void updateLastDatabases(const QSharedPointer<Database>& database);
     bool warnOnExport();
     void displayUnlockDialog();

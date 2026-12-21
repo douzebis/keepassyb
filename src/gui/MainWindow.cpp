@@ -19,19 +19,24 @@
 #include "MainWindow.h"
 #include "ui_MainWindow.h"
 
+#include <QCheckBox>
 #include <QCloseEvent>
 #include <QDesktopServices>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFileInfo>
 #include <QInputDialog>
+#include <QLabel>
 #include <QList>
 #include <QMimeData>
 #include <QProgressDialog>
+#include <QPushButton>
 #include <QShortcut>
 #include <QStatusBar>
 #include <QThread>
 #include <QTimer>
 #include <QToolButton>
+#include <QVBoxLayout>
 #include <QWindow>
 
 #include <algorithm>
@@ -47,6 +52,7 @@
 #include "core/Tools.h"
 #include "gui/AboutDialog.h"
 #include "gui/ActionCollection.h"
+#include "gui/FileDialog.h"
 #include "gui/Icons.h"
 #include "gui/MessageBox.h"
 #include "gui/SearchWidget.h"
@@ -81,6 +87,93 @@
 #endif
 
 const QString MainWindow::BaseWindowTitle = "KeePassYB";
+
+namespace
+{
+    /// The recovery copy of a new key file kept on a security key, before
+    /// anything is written (yb spec 0056 S3 step 2): saved to a file (a USB
+    /// stick, another machine), or shown as hexadecimal to write down; going
+    /// on without one needs an explicit confirmation.  true: go on.
+    bool askRecoveryCopy(QWidget* parent, const QString& vault, const QByteArray& keyFile, const QString& hex)
+    {
+        QDialog dialog(parent);
+        dialog.setWindowTitle(MainWindow::tr("Recovery copy of the key file"));
+        auto* layout = new QVBoxLayout(&dialog);
+        auto* text = new QLabel(MainWindow::tr("%1 will be unlocked by a key file kept on the security key.<br><br>"
+                                               "<b>Without a copy of the key file, losing or resetting this "
+                                               "security key loses the vault.</b> Save a recovery copy now (on a "
+                                               "USB stick, another machine), or write the key down.")
+                                    .arg(vault.toHtmlEscaped()),
+                                &dialog);
+        text->setWordWrap(true);
+        layout->addWidget(text);
+
+        auto* saveButton = new QPushButton(MainWindow::tr("Save a copy…"), &dialog);
+        auto* hexButton = new QPushButton(MainWindow::tr("Show as hexadecimal"), &dialog);
+        auto* row = new QHBoxLayout();
+        row->addWidget(saveButton);
+        row->addWidget(hexButton);
+        row->addStretch();
+        layout->addLayout(row);
+        auto* done = new QLabel(&dialog);
+        done->setWordWrap(true);
+        done->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        done->setVisible(false);
+        layout->addWidget(done);
+        auto* lost = new QCheckBox(MainWindow::tr("I understand the vault is lost without the security key"), &dialog);
+        layout->addWidget(lost);
+
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, &dialog);
+        auto* goOn = buttons->addButton(MainWindow::tr("Continue"), QDialogButtonBox::AcceptRole);
+        goOn->setEnabled(false);
+        QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+
+        bool copied = false;
+        const auto update = [&] { goOn->setEnabled(copied || lost->isChecked()); };
+        QObject::connect(lost, &QCheckBox::toggled, &dialog, update);
+        QObject::connect(saveButton, &QPushButton::clicked, &dialog, [&] {
+            const auto suggested = FileDialog::getLastDir("keyfile") + "/"
+                                   + (vault.endsWith(".kdbx") ? vault.chopped(5) : vault) + ".keyx";
+            const auto path = fileDialog()->getSaveFileName(&dialog,
+                                                            MainWindow::tr("Save a recovery copy of the key file"),
+                                                            suggested,
+                                                            MainWindow::tr("Key file").append(" (*.keyx)"));
+            if (path.isEmpty()) {
+                return;
+            }
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) || file.write(keyFile) != keyFile.size()
+                || !file.flush()) {
+                done->setText(
+                    MainWindow::tr("The copy could not be saved: %1").arg(file.errorString().toHtmlEscaped()));
+                done->setVisible(true);
+                return;
+            }
+            file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+            file.close();
+            FileDialog::saveLastDir("keyfile", path, true);
+            copied = true;
+            done->setText(MainWindow::tr("A recovery copy was saved to %1.").arg(path.toHtmlEscaped()));
+            done->setVisible(true);
+            update();
+        });
+        QObject::connect(hexButton, &QPushButton::clicked, &dialog, [&] {
+            QStringList groups;
+            for (int i = 0; i < hex.size(); i += 8) {
+                groups << hex.mid(i, 8);
+            }
+            done->setText(MainWindow::tr("The key, to write down (a file holding these 64 hexadecimal digits is a "
+                                         "key file any KeePass client opens):<br><tt>%1<br>%2</tt>")
+                              .arg(groups.mid(0, 4).join(' '), groups.mid(4).join(' ')));
+            done->setVisible(true);
+            copied = true;
+            update();
+        });
+        return dialog.exec() == QDialog::Accepted;
+    }
+} // namespace
 
 MainWindow* g_MainWindow = nullptr;
 MainWindow* getMainWindow()
@@ -454,22 +547,22 @@ MainWindow::MainWindow()
     connect(m_ui->actionDatabaseNew, SIGNAL(triggered()), m_ui->tabWidget, SLOT(newDatabase()));
     connect(m_ui->actionDatabaseOpen, SIGNAL(triggered()), m_ui->tabWidget, SLOT(openDatabase()));
 
-    // Databases stored on a YubiKey: the PIN, when the device needs it (the
-    // PIV PIN for a legacy store, the FIDO2 PIN for a post-quantum one).
+    // Databases stored on a security key: the PIN, when the device needs it
+    // (the PIV PIN for a legacy store, the FIDO2 PIN for a post-quantum
+    // one), naming the device (yb spec 0056 S2).
     auto* storage = DeviceStorage::instance();
-    storage->setPinPrompt([this](const QString& serial, DeviceStorage::StoreKind kind) {
+    storage->setPinPrompt([this](const QString& device, DeviceStorage::StoreKind kind) {
         const auto pin = kind == DeviceStorage::StoreKind::PostQuantum ? tr("FIDO2 PIN") : tr("PIV PIN");
         bool ok = false;
-        auto entered = QInputDialog::getText(this,
-                                             tr("YubiKey %1").arg(pin),
-                                             serial.isEmpty() ? tr("YubiKey %1:").arg(pin)
-                                                              : tr("%1 of YubiKey %2:").arg(pin, serial),
-                                             QLineEdit::Password,
-                                             {},
-                                             &ok);
+        auto entered = QInputDialog::getText(this, pin, tr("%1 of %2:").arg(pin, device), QLineEdit::Password, {}, &ok);
         return ok ? entered : QString();
     });
-    // Slow YubiKey operations, and the touch they wait for: a modal
+    // The recovery copy of a key file kept on a security key (yb spec 0056
+    // S3).
+    storage->setRecoveryCopyPrompt([this](const QString& vault, const QByteArray& keyFile, const QString& hex) {
+        return askRecoveryCopy(this, vault, keyFile, hex);
+    });
+    // Slow security key operations, and the touch they wait for: a modal
     // progress dialog (yb spec 0047 S4), shown after 300 ms, at once for a
     // touch (yb spec 0051 S5).
     storage->setProgress([this](const QString& text, bool now) {
@@ -477,20 +570,20 @@ MainWindow::MainWindow()
     });
     storage->setNotice(
         [this](const QString& message) { displayGlobalMessage(message, MessageWidget::Information, true); });
-    // A vault of a locked YubiKey is read without the YubiKey's check only
-    // after the user agrees (yb spec 0044).
+    // A vault of a locked security key is read without the device's check
+    // only after the user agrees (yb spec 0044).
     storage->setUnverifiedReadPrompt([this](const QString& blob, const QString& reason, bool kdbx3) {
         auto text = tr("%1<br><br>%2 can be opened anyway: its content is protected by your master password, "
-                       "but the YubiKey's own integrity check will be skipped. You will not be able to save it "
-                       "to this YubiKey while it is locked; use Save As to keep changes in a file.")
+                       "but the security key's own integrity check will be skipped. You will not be able to save "
+                       "it to this security key while it is locked; use Save As to keep changes in a file.")
                         .arg(reason.toHtmlEscaped(), blob.toHtmlEscaped());
         if (kdbx3) {
             text += tr("<br><br><b>This database uses the older KDBX 3.1 format, which does not fully detect "
-                       "changes to its content: without the YubiKey's check, a modified database might open "
+                       "changes to its content: without the security key's check, a modified database might open "
                        "without notice.</b> To avoid this, convert it: Database settings → Encryption → KDBX 4.");
         }
         return MessageBox::question(this,
-                                    tr("Open without the YubiKey's check?"),
+                                    tr("Open without the security key's check?"),
                                     text,
                                     MessageBox::Open | MessageBox::Cancel,
                                     MessageBox::Cancel)
@@ -727,8 +820,8 @@ void MainWindow::restoreConfigState()
                 openDatabase(filename);
             }
         }
-        // A database on a YubiKey is not reopened at start-up: it is opened
-        // through Open Database, which uses its stored master password.
+        // A database on a security key is not reopened at start-up: it is
+        // opened through Open Database, which names the device.
         auto lastActiveFile = config()->get(Config::LastActiveDatabase).toString();
         if (!lastActiveFile.isEmpty() && !DeviceStorage::isDeviceLocation(lastActiveFile)) {
             openDatabase(lastActiveFile);
@@ -1094,6 +1187,12 @@ void MainWindow::updateWindowTitle()
         if (isModified && customWindowTitlePart.endsWith("*")) {
             customWindowTitlePart.remove(customWindowTitlePart.size() - 1, 1);
         }
+        // A vault on a security key names its device (yb spec 0056 S2).
+        QString device, blob;
+        auto* dbWidget = m_ui->tabWidget->databaseWidgetFromIndex(tabWidgetIndex);
+        if (dbWidget && DeviceStorage::parse(dbWidget->database()->filePath(), &device, &blob)) {
+            customWindowTitlePart = tr("%1 on %2").arg(customWindowTitlePart, DeviceStorage::deviceName(device));
+        }
         m_ui->actionDatabaseSave->setEnabled(m_ui->tabWidget->canSave(tabWidgetIndex));
     } else if (stackedWidgetIndex == StackedWidgetIndex::SettingsScreen) {
         customWindowTitlePart = tr("Settings");
@@ -1399,10 +1498,10 @@ void MainWindow::hideEvent(QHideEvent* event)
 }
 
 /**
- * The progress dialog of a slow YubiKey operation (yb spec 0047 S4): `text`
+ * The progress dialog of a slow security key operation (yb spec 0047 S4): `text`
  * says what it does, or is empty when it ends.  It appears only after 300
  * ms, so that a quick operation does not flash it, and it has no Cancel
- * button: a YubiKey write must not be interrupted.
+ * button: a write to the device must not be interrupted.
  */
 void MainWindow::showYubiKeyProgress(const QString& text, bool now)
 {
@@ -1416,7 +1515,7 @@ void MainWindow::showYubiKeyProgress(const QString& text, bool now)
     }
     if (!m_yubiKeyProgress) {
         m_yubiKeyProgress = new QProgressDialog(text, QString(), 0, 0, this);
-        m_yubiKeyProgress->setWindowTitle(tr("YubiKey"));
+        m_yubiKeyProgress->setWindowTitle(tr("Security key"));
         m_yubiKeyProgress->setWindowModality(Qt::ApplicationModal);
         m_yubiKeyProgress->setCancelButton(nullptr);
         m_yubiKeyProgress->setAutoClose(false);
@@ -1446,7 +1545,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
         return;
     }
 
-    // Vaults on a YubiKey: no more reads while closing (yb spec 0047 S2);
+    // Vaults on a security key: no more reads while closing (yb spec 0047 S2);
     // a save asked at exit still writes.
     DeviceStorage::instance()->setQuitting(true);
     m_appExiting = saveLastDatabases();
@@ -1627,7 +1726,7 @@ void MainWindow::updateTrayIcon()
             menu->addAction(m_ui->actionLockAllDatabases);
 
 #ifdef Q_OS_MACOS
-            auto actionQuit = new QAction(tr("Quit KeePassXC"), menu);
+            auto actionQuit = new QAction(tr("Quit KeePassYB"), menu);
             connect(actionQuit, SIGNAL(triggered()), SLOT(appExit()));
             menu->addAction(actionQuit);
 #else

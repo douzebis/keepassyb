@@ -28,6 +28,7 @@
 #include "gui/entry/EntryModel.h"
 #include "remote/RemoteHandler.h"
 
+class CompositeKey;
 class DatabaseOpenDialog;
 class DatabaseOpenWidget;
 class DatabaseSettingsDialog;
@@ -81,6 +82,11 @@ public:
 
     DatabaseWidget::Mode currentMode() const;
     bool isLocked() const;
+    /// The new vault will be unlocked by this security key
+    /// (`<family>/<serial>`, chosen in the new-database wizard, yb spec 0056
+    /// S3) with `keyFile`, already its key: its first save stores the key
+    /// file there, then the vault.
+    void setPendingSecurityKey(const QString& device, const QByteArray& keyFile);
     bool isSaving() const;
     bool isSorted() const;
     bool isSearchActive() const;
@@ -349,10 +355,10 @@ private:
 
     // Autosave delay
     QPointer<QTimer> m_autosaveTimer;
-    /// What triggered the next save of a vault on the YubiKey, for its log
+    /// What triggered the next save of a vault on the security key, for its log
     /// (yb spec 0047 S1); empty: Save.
     QString m_deviceSaveTrigger;
-    /// A vault on the YubiKey is saved after a quiet delay (yb spec 0050 S2).
+    /// A vault on the security key is saved after a quiet delay (yb spec 0050 S2).
     QPointer<QTimer> m_deviceSaveTimer;
     /// The last automatic save failed: none until the content changes
     /// from this (its normalized hash at the failure).
@@ -363,7 +369,14 @@ private:
     QPointer<QAction> m_deviceRetry;
     bool isOnDevice() const;
     bool resolveFailedDeviceSave();
-    bool chooseSaveLocation(QString* location);
+    bool chooseSaveLocation(QString* location, bool* keyFile);
+    void clearPendingSecurityKey();
+    QString m_pendingSecurityKey;
+    QByteArray m_pendingKeyFile;
+    /// The key `m_pendingKeyFile` gives: a key changed since (Database
+    /// settings) drops the pending key file.
+    QSharedPointer<const CompositeKey> m_pendingKey;
+    bool protectWithSecurityKey(const QString& location);
 
     // Auto-Type related
     QString m_searchStringForAutoType;

@@ -94,7 +94,7 @@ void DatabaseTabWidget::toggleTabbar()
  *
  * @return pointer to the configured new database, nullptr on failure
  */
-QSharedPointer<Database> DatabaseTabWidget::execNewDatabaseWizard()
+QSharedPointer<Database> DatabaseTabWidget::execNewDatabaseWizard(QString* securityKey, QByteArray* keyFile)
 {
     // use QScopedPointer to ensure deletion after scope ends, but still parent
     // it to this to make it modal and allow easier access in unit tests
@@ -106,6 +106,10 @@ QSharedPointer<Database> DatabaseTabWidget::execNewDatabaseWizard()
     auto db = wizard->takeDatabase();
     if (!db) {
         return {};
+    }
+    if (securityKey && keyFile) {
+        *securityKey = wizard->securityKey();
+        *keyFile = wizard->takeKeyFile();
     }
     Q_ASSERT(db->key());
     Q_ASSERT(db->kdf());
@@ -124,12 +128,16 @@ QSharedPointer<Database> DatabaseTabWidget::execNewDatabaseWizard()
 
 DatabaseWidget* DatabaseTabWidget::newDatabase()
 {
-    auto db = execNewDatabaseWizard();
+    QString securityKey;
+    QByteArray keyFile;
+    auto db = execNewDatabaseWizard(&securityKey, &keyFile);
     if (!db) {
         return nullptr;
     }
 
     auto dbWidget = new DatabaseWidget(db, this);
+    dbWidget->setPendingSecurityKey(securityKey, keyFile);
+    keyFile.fill('\0');
     addDatabaseTab(dbWidget);
     db->markAsModified();
     return dbWidget;
@@ -137,47 +145,47 @@ DatabaseWidget* DatabaseTabWidget::newDatabase()
 
 void DatabaseTabWidget::openDatabase()
 {
-    // With yb installed and a YubiKey set up for it connected (yb lists its
-    // vaults without the PIN, maybe none yet), offer the YubiKey after a
-    // file; otherwise, as always, the file dialog.
-    QString error;
-    DeviceStorage::Status status;
-    // The YubiKey as it is now (yb spec 0050 S1).
-    DeviceStorage::instance()->refresh({});
-    const auto vaults = DeviceStorage::instance()->listVaults({}, &error, &status);
-    const bool severalYubiKeys = status == DeviceStorage::SeveralDevices;
-    if (!error.isEmpty() && !severalYubiKeys) {
+    // With yb installed and security keys set up for it connected (yb lists
+    // their vaults without the PIN, maybe none yet), offer their vaults
+    // after a file; otherwise, as always, the file dialog.  Each device is
+    // named by its family and serial (yb spec 0056 S2).
+    auto* storage = DeviceStorage::instance();
+    const auto devices = storage->listDevices();
+    if (devices.isEmpty()) {
         openDatabaseFile();
         return;
     }
 
-    QStringList vaultChoices;
-    for (const auto& vault : vaults) {
-        vaultChoices << tr("%1 (on the YubiKey)").arg(vault);
-    }
     const auto aFile = tr("A file…");
-    const auto otherYubiKey = tr("A vault on another YubiKey (by serial number)…");
-    // The serial number only matters to choose among several YubiKeys (no
-    // vault is listed then).
-    auto choices = QStringList{aFile} + vaultChoices;
-    if (severalYubiKeys) {
-        choices << otherYubiKey;
+    QStringList choices{aFile};
+    QStringList locations{QString()};
+    for (const auto& device : devices) {
+        QString error;
+        // The device as it is now (yb spec 0050 S1).
+        storage->refresh(device.id());
+        const auto vaults = storage->listVaults(device.id(), &error);
+        if (!error.isEmpty()) {
+            continue;
+        }
+        for (const auto& vault : vaults) {
+            choices << tr("%1 on %2").arg(vault, device.title());
+            locations << DeviceStorage::location(device.id(), vault);
+        }
     }
 
-    const auto label = severalYubiKeys    ? tr("Open (several YubiKeys are connected):")
-                       : vaults.isEmpty() ? tr("Open (no vault on the YubiKey yet):")
-                                          : tr("Open:");
+    const auto label = choices.size() == 1 ? tr("Open (no vault on the security key yet):") : tr("Open:");
     bool ok = false;
     const auto choice = QInputDialog::getItem(this, tr("Open database"), label, choices, 0, false, &ok);
     if (!ok) {
         return;
     }
-    if (choice == aFile) {
+    const auto location = locations.value(choices.indexOf(choice));
+    if (location.isEmpty()) {
         openDatabaseFile();
-    } else if (choice == otherYubiKey) {
-        openDatabaseFromOtherDevice();
     } else {
-        openDeviceVault({}, vaults.at(vaultChoices.indexOf(choice)));
+        // The unlock dialog asks for the master password, or, for a vault
+        // unlocked by the security key, its FIDO2 PIN (yb spec 0056 S4).
+        addDatabaseTab(location);
     }
 }
 
@@ -206,6 +214,10 @@ void DatabaseTabWidget::addDatabaseTab(const QString& filePath,
                                        const QString& password,
                                        const QString& keyfile)
 {
+    if (DeviceStorage::isOldLocation(filePath)) {
+        forgetOldLocation(filePath);
+        return;
+    }
     // A database on a device is named by its location, not a file path:
     // no separator conversion, no existence check on disk.
     const bool onDevice = DeviceStorage::isDeviceLocation(filePath);
@@ -240,49 +252,22 @@ void DatabaseTabWidget::addDatabaseTab(const QString& filePath,
 }
 
 /**
- * A vault on a YubiKey chosen by its serial number, when several are
- * connected.
+ * An old `yubikey:` location (recent files, the command line): say how to
+ * open the vault now, and drop it from the recent files; nothing is
+ * migrated silently (yb spec 0056 S1).
  */
-void DatabaseTabWidget::openDatabaseFromOtherDevice()
+void DatabaseTabWidget::forgetOldLocation(const QString& location)
 {
-    bool ok = false;
-    const auto serial =
-        QInputDialog::getText(this, tr("Open database"), tr("YubiKey serial number:"), QLineEdit::Normal, {}, &ok)
-            .trimmed();
-    if (!ok || serial.isEmpty()) {
-        return;
+    emit messageGlobal(DeviceStorage::oldLocationMessage(), MessageWidget::Error);
+    auto lastDatabases = config()->get(Config::LastDatabases).toStringList();
+    lastDatabases.removeAll(location);
+    config()->set(Config::LastDatabases, lastDatabases);
+    auto lastOpened = config()->get(Config::LastOpenedDatabases).toStringList();
+    lastOpened.removeAll(location);
+    config()->set(Config::LastOpenedDatabases, lastOpened);
+    if (config()->get(Config::LastActiveDatabase).toString() == location) {
+        config()->remove(Config::LastActiveDatabase);
     }
-    QString error;
-    DeviceStorage::instance()->refresh(serial);
-    const auto vaults = DeviceStorage::instance()->listVaults(serial, &error);
-    if (!error.isEmpty()) {
-        emit messageGlobal(error, MessageWidget::Error);
-        return;
-    }
-    if (vaults.isEmpty()) {
-        emit messageGlobal(tr("No vault (*.kdbx) on YubiKey %1.").arg(serial), MessageWidget::Information);
-        return;
-    }
-    const auto vault = QInputDialog::getItem(this, tr("Open database"), tr("Vault:"), vaults, 0, false, &ok);
-    if (ok) {
-        openDeviceVault(serial, vault);
-    }
-}
-
-/**
- * Open a vault on a YubiKey, through libyubiblob.  If the YubiKey also
- * holds the vault's master password (`<vault>.passwd`), unlock with it;
- * the PIN is asked when first needed.
- */
-void DatabaseTabWidget::openDeviceVault(const QString& serial, const QString& vault)
-{
-    const auto location = DeviceStorage::location(serial, vault);
-    QString password, error;
-    if (!DeviceStorage::instance()->readPassword(location, &password, &error)) {
-        emit messageGlobal(error, MessageWidget::Error);
-        return;
-    }
-    addDatabaseTab(location, false, password);
 }
 
 /**
@@ -395,7 +380,9 @@ void DatabaseTabWidget::importFile()
         }
         default:
             // Start the new database wizard with the imported database
-            auto newDb = execNewDatabaseWizard();
+            QString securityKey;
+            QByteArray keyFile;
+            auto newDb = execNewDatabaseWizard(&securityKey, &keyFile);
             if (newDb) {
                 // Merge the imported db into the new one
                 Merger merger(db.data(), newDb.data());
@@ -406,6 +393,8 @@ void DatabaseTabWidget::importFile()
                 newDb->rootGroup()->setNotes(db->rootGroup()->notes());
                 // Show the new database
                 auto dbWidget = new DatabaseWidget(newDb, this);
+                dbWidget->setPendingSecurityKey(securityKey, keyFile);
+                keyFile.fill('\0');
                 addDatabaseTab(dbWidget);
                 newDb->markAsModified();
                 return;
@@ -540,7 +529,7 @@ bool DatabaseTabWidget::saveDatabase(int index)
         index = currentIndex();
     }
 
-    // A vault on a YubiKey: after 0.25 s without another request (yb spec
+    // A vault on a security key: after 0.25 s without another request (yb spec
     // 0051 S1).
     auto* widget = databaseWidgetFromIndex(index);
     if (DeviceStorage::isDeviceLocation(widget->database()->filePath())) {

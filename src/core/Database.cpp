@@ -141,6 +141,14 @@ bool Database::open(const QString& filePath, QSharedPointer<const CompositeKey> 
         return false;
     }
 
+    // An old `yubikey:` location is refused, saying so (yb spec 0056 S1).
+    if (DeviceStorage::isOldLocation(filePath)) {
+        if (error) {
+            *error = DeviceStorage::oldLocationMessage();
+        }
+        return false;
+    }
+
     // A database on a device is read into memory; one in a file is read
     // from the file.
     const bool onDevice = DeviceStorage::isDeviceLocation(filePath);
@@ -395,11 +403,11 @@ bool Database::saveAs(const QString& filePath, SaveAction action, const QString&
  */
 bool Database::saveToDevice(const QString& location, QString* error)
 {
-    // A vault changed on the YubiKey since this database read or saved it
-    // is not overwritten, unless the user chose to (yb spec 0050 S3).  As
-    // for a file: the version on the YubiKey, as KeePassYB last saw it,
-    // must still be the one this database is based on (its first block's
-    // hash); and the YubiKey must not have changed since (IF_UNCHANGED).
+    // A vault changed on the security key since this database read or saved
+    // it is not overwritten, unless the user chose to (yb spec 0050 S3).  As
+    // for a file: the version on the device, as KeePassYB last saw it, must
+    // still be the one this database is based on (its first block's hash);
+    // and the device must not have changed since (IF_UNCHANGED).
     const bool ifUnchanged = !m_ignoreFileChangesUntilSaved && location == m_data.filePath;
     if (ifUnchanged && !m_fileBlockHash.isEmpty()) {
         QByteArray current;
@@ -410,7 +418,7 @@ bool Database::saveToDevice(const QString& location, QString* error)
             && QCryptographicHash::hash(current.left(kFileBlockToHashSizeBytes), QCryptographicHash::Md5)
                    != m_fileBlockHash) {
             if (error) {
-                *error = tr("%1 was changed on the YubiKey since it was opened: nothing was written.")
+                *error = tr("%1 was changed on the security key since it was opened: nothing was written.")
                              .arg(location.section('/', -1));
             }
             QMetaObject::invokeMethod(this, "databaseFileChanged", Qt::QueuedConnection, Q_ARG(bool, true));
@@ -421,7 +429,7 @@ bool Database::saveToDevice(const QString& location, QString* error)
 
     // Random padding against a size side channel through KeeShare
     // (KeePassXC commit 72fc0069): only for a vault that uses KeeShare,
-    // whose room on a YubiKey is otherwise wasted (yb spec 0051 S2).  The
+    // whose room on a security key is otherwise wasted (yb spec 0051 S2).  The
     // key is KeeShare's own (KeeShare::isShared), tested here so that the
     // core does not depend on KeeShare.
     const auto groups = m_rootGroup->groupsRecursive(true);
@@ -435,7 +443,7 @@ bool Database::saveToDevice(const QString& location, QString* error)
         m_metadata->customData()->remove(CustomData::RandomSlug);
     }
 
-    // First saved to a YubiKey (a new vault, or Save As from a file): no
+    // First saved to a security key (a new vault, or Save As from a file): no
     // old versions of entries by default, to save room; the user may raise
     // the setting (yb spec 0051 S4).
     const bool firstOnDevice = !DeviceStorage::isDeviceLocation(m_data.filePath);
@@ -445,8 +453,8 @@ bool Database::saveToDevice(const QString& location, QString* error)
             entry->truncateHistory();
         }
         DeviceStorage::instance()->notify(
-            tr("%1 keeps no old versions of its entries on the YubiKey, to save room: change it in Database "
-               "settings, History.")
+            tr("%1 keeps no old versions of its entries on the security key, to save room: change it in "
+               "Database settings, History.")
                 .arg(location.section('/', -1)));
     }
 
@@ -1363,7 +1371,7 @@ bool Database::hasNonDataChanges() const
 
 void Database::markAsModified()
 {
-    // KeePassYB: why a vault on the YubiKey counts as modified, once per
+    // KeePassYB: why a vault on a security key counts as modified, once per
     // change since the last save (yb spec 0047 S1).
     if (!m_modified && DeviceStorage::isDeviceLocation(m_data.filePath)) {
         if (const auto* source = sender()) {

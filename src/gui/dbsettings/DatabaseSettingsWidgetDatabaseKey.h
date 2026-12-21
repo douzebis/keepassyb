@@ -55,6 +55,12 @@ private slots:
 
 private:
     void setAdditionalKeyOptionsVisible(bool show);
+    void setUpSecurityKey();
+    void saveRecoveryCopy();
+    void newKeyFile();
+    void unlockWithMasterPassword();
+    void unlockWithSecurityKey();
+    bool saveToDevice();
 
     // clang-format off
     bool addToCompositeKey(KeyComponentWidget* widget,
@@ -72,6 +78,8 @@ private:
     const QPointer<PasswordEditWidget> m_passwordEditWidget;
     const QPointer<KeyFileEditWidget> m_keyFileEditWidget;
     const QPointer<YubiKeyEditWidget> m_yubiKeyEditWidget;
+    /// A vault on a security key: how it is unlocked (yb spec 0056 S6).
+    QPointer<QWidget> m_securityKeyBox;
 };
 
 #endif // KEEPASSXC_DATABASESETTINGSWIDGETDATABASEKEY_H

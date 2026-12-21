@@ -23,6 +23,11 @@
 #include "config-keepassx.h"
 
 #include "core/AsyncTask.h"
+#include "core/Database.h"
+#include "keys/CompositeKey.h"
+#include "keys/FileKey.h"
+
+#include <QBuffer>
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -35,15 +40,15 @@
 Q_LOGGING_CATEGORY(lcYubiKey, "keepassyb.yubikey", QtWarningMsg)
 
 /**
- * Times one operation on the YubiKey and logs it when it ends (yb spec 0047
+ * Times one operation on the security key and logs it when it ends (yb spec 0047
  * S1): the total, split into waiting for the PIN prompt, waiting for a
- * touch (from the touch callback to the end), and the YubiKey itself.
+ * touch (from the touch callback to the end), and the device itself.
  */
 class OpLog
 {
 public:
     /// `shown`: what the progress dialog says while it runs; `touch`: what
-    /// it says while the YubiKey waits for a touch (what the touch is for,
+    /// it says while the device waits for a touch (what the touch is for,
     /// yb spec 0051 S5).
     OpLog(DeviceStorage* storage, const char* what, const QString& blob, const QString& shown, const QString& touch)
         : m_storage(storage)
@@ -68,7 +73,7 @@ public:
         }
         const auto total = m_total.elapsed();
         const auto touch = m_touchMs >= 0 ? m_touchMs : m_touch.isValid() ? m_touch.elapsed() : 0;
-        qCInfo(lcYubiKey).noquote() << QString("%1 %2: %3 in %4 ms (PIN prompt %5 ms, touch %6 ms, YubiKey %7 ms)")
+        qCInfo(lcYubiKey).noquote() << QString("%1 %2: %3 in %4 ms (PIN prompt %5 ms, touch %6 ms, device %7 ms)")
                                            .arg(m_what, m_blob, m_outcome)
                                            .arg(total)
                                            .arg(m_pinMs)
@@ -84,7 +89,7 @@ public:
     {
         m_pinMs += ms;
     }
-    /// The YubiKey waits for a touch: say what for, at once.
+    /// The device waits for a touch: say what for, at once.
     void touchStarted()
     {
         if (!m_touch.isValid()) {
@@ -137,7 +142,9 @@ private:
 
 namespace
 {
-    const QString kScheme = QStringLiteral("yubikey:");
+    const QString kScheme = QStringLiteral("yb:");
+    /// Before yb spec 0056: refused, with a message.
+    const QString kOldScheme = QStringLiteral("yubikey:");
 
     QString tr(const char* text)
     {
@@ -148,6 +155,59 @@ namespace
     QString stem(const QString& blob)
     {
         return blob.endsWith(".kdbx") ? blob.chopped(5) : blob;
+    }
+
+    /// A new key file written while the vault still uses the old one (yb
+    /// spec 0056 S6): `<vault>.keyx.new`, until the vault is written with
+    /// it.  Not a `.kdbx` blob, so not listed as a vault.
+    QString pendingKeyFileName(const QString& blob)
+    {
+        return DeviceStorage::keyFileName(blob) + ".new";
+    }
+
+    /// The stored master password of KeePassYB before yb spec 0056 (spec
+    /// 0046 S3, withdrawn): no longer read or written.
+    QString obsoletePasswordName(const QString& blob)
+    {
+        return stem(blob) + ".passwd";
+    }
+
+    /// The family's part of a location (yb spec 0056 S1).
+    QString familyToken(DeviceStorage::Family family)
+    {
+        return family == DeviceStorage::Family::ETokenFusion ? QStringLiteral("etoken") : QStringLiteral("yubikey");
+    }
+
+    bool familyFromToken(const QString& token, DeviceStorage::Family* family)
+    {
+        if (token == QLatin1String("yubikey")) {
+            *family = DeviceStorage::Family::YubiKey;
+            return true;
+        }
+        if (token == QLatin1String("etoken")) {
+            *family = DeviceStorage::Family::ETokenFusion;
+            return true;
+        }
+        return false;
+    }
+
+    QString familyName(DeviceStorage::Family family)
+    {
+        return family == DeviceStorage::Family::ETokenFusion ? QStringLiteral("eToken Fusion")
+                                                             : QStringLiteral("YubiKey");
+    }
+
+    /// What the progress dialog says while the device waits for a touch,
+    /// naming the device (yb spec 0056 S2): `action` is what the touch is
+    /// for ("save Passwords.kdbx").
+    QString touchPrompt(const QString& device, const QString& action)
+    {
+        DeviceStorage::Family family;
+        if (!familyFromToken(device.section('/', 0, 0), &family)) {
+            return tr("Touch your security key to %1.").arg(action);
+        }
+        return family == DeviceStorage::Family::ETokenFusion ? tr("Touch the tip of the eToken to %1.").arg(action)
+                                                             : tr("Touch your YubiKey to %1.").arg(action);
     }
 
     /// The PIN that protects a store of this kind, as the user knows it.
@@ -186,6 +246,33 @@ namespace
         }
     }
 
+    bool isPinFailure(DeviceStorage::Status status)
+    {
+        return status == DeviceStorage::WrongPin || status == DeviceStorage::PinBlocked
+               || status == DeviceStorage::Replug || status == DeviceStorage::FewPinAttempts;
+    }
+
+    /// A key file's content as a KeePass key: the key file alone (yb spec
+    /// 0056 S3).
+    QSharedPointer<CompositeKey> keyFromKeyFile(const QByteArray& keyFile, QString* error)
+    {
+        auto bytes = keyFile;
+        QBuffer buffer(&bytes);
+        buffer.open(QIODevice::ReadOnly);
+        auto fileKey = QSharedPointer<FileKey>::create();
+        QString loadError;
+        const bool loaded = fileKey->load(&buffer, &loadError);
+        buffer.close();
+        bytes.fill('\0');
+        if (!loaded) {
+            *error = tr("The key file kept on the security key cannot be read: %1").arg(loadError);
+            return {};
+        }
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(fileKey);
+        return key;
+    }
+
 #ifdef KPXC_FEATURE_YUBIBLOB
     static_assert(DeviceStorage::Ok == YUBIBLOB_OK && DeviceStorage::NotFound == YUBIBLOB_ERR_NOT_FOUND
                       && DeviceStorage::StoreFull == YUBIBLOB_ERR_STORE_FULL
@@ -199,9 +286,10 @@ namespace
                       && DeviceStorage::Changed == YUBIBLOB_ERR_CHANGED,
                   "DeviceStorage::Status mirrors libyubiblob's status codes");
 
-    /// The device side on libyubiblob: a snapshot session per YubiKey,
-    /// kept while it answers (yb spec 0050 S1); closed when the YubiKey is
-    /// gone, so that one plugged back in is simply found again.
+    /// The device side on libyubiblob: a snapshot session per device, kept
+    /// while it answers (yb spec 0050 S1); closed when the device is gone,
+    /// so that one plugged back in is simply found again.  Sessions keep the
+    /// store's management key once unwrapped (yb spec 0056 S5).
     class YubiblobBackend : public DeviceStorage::Backend
     {
     public:
@@ -213,33 +301,61 @@ namespace
 
         ~YubiblobBackend() override
         {
+            // Closing a session drops its cached management key, zeroized.
             for (auto* handle : std::as_const(m_sessions)) {
                 yubiblob_close(handle);
             }
         }
 
-        DeviceStorage::Status refresh(const QString& serial, QString* error) override
+        DeviceStorage::Status listDevices(QList<DeviceStorage::Device>* devices, QString* error) override
         {
-            auto known = m_sessions.constFind(serial);
+            if (!compatible(error)) {
+                return DeviceStorage::NotAvailable;
+            }
+            yubiblob_device_t* found = nullptr;
+            size_t count = 0;
+            auto status = check(yubiblob_list_devices(&found, &count), error);
+            if (status != DeviceStorage::Ok) {
+                return status;
+            }
+            devices->clear();
+            for (size_t i = 0; i < count; ++i) {
+                const auto& d = found[i];
+                DeviceStorage::Device device;
+                device.family = d.family == YUBIBLOB_FAMILY_ETOKEN_FUSION ? DeviceStorage::Family::ETokenFusion
+                                                                          : DeviceStorage::Family::YubiKey;
+                device.serial = d.serial_text ? QString::fromUtf8(d.serial_text) : QString::number(d.serial);
+                device.label = d.label ? QString::fromUtf8(d.label) : QString();
+                device.firmware = d.firmware ? QString::fromUtf8(d.firmware) : QString();
+                device.hasStore = d.has_store;
+                devices->append(device);
+            }
+            yubiblob_devices_free(found, count);
+            return DeviceStorage::Ok;
+        }
+
+        DeviceStorage::Status refresh(const QString& device, QString* error) override
+        {
+            auto known = m_sessions.constFind(device);
             if (known == m_sessions.constEnd()) {
                 // A new session reads the store.
                 yubiblob_session_t* handle = nullptr;
-                return session(serial, &handle, error);
+                return session(device, &handle, error);
             }
-            return done(serial, check(yubiblob_refresh(*known), error));
+            return done(device, check(yubiblob_refresh(*known), error));
         }
 
         DeviceStorage::Status
-        list(const QString& serial, QList<DeviceStorage::BlobInfo>* blobs, QString* error) override
+        list(const QString& device, QList<DeviceStorage::BlobInfo>* blobs, QString* error) override
         {
             yubiblob_session_t* handle = nullptr;
-            auto status = session(serial, &handle, error);
+            auto status = session(device, &handle, error);
             if (status != DeviceStorage::Ok) {
                 return status;
             }
             yubiblob_blob_info_t* found = nullptr;
             size_t count = 0;
-            status = done(serial, check(yubiblob_list(handle, &found, &count), error));
+            status = done(device, check(yubiblob_list(handle, &found, &count), error));
             if (status != DeviceStorage::Ok) {
                 return status;
             }
@@ -252,15 +368,15 @@ namespace
             return DeviceStorage::Ok;
         }
 
-        DeviceStorage::Status storeKind(const QString& serial, DeviceStorage::StoreKind* kind, QString* error) override
+        DeviceStorage::Status storeKind(const QString& device, DeviceStorage::StoreKind* kind, QString* error) override
         {
             yubiblob_session_t* handle = nullptr;
-            auto status = session(serial, &handle, error);
+            auto status = session(device, &handle, error);
             if (status != DeviceStorage::Ok) {
                 return status;
             }
             yubiblob_store_info_t info{};
-            status = done(serial, check(yubiblob_store_info(handle, &info), error));
+            status = done(device, check(yubiblob_store_info(handle, &info), error));
             if (status == DeviceStorage::Ok) {
                 *kind = info.kind == YUBIBLOB_KIND_POST_QUANTUM ? DeviceStorage::StoreKind::PostQuantum
                                                                 : DeviceStorage::StoreKind::Legacy;
@@ -268,7 +384,7 @@ namespace
             return status;
         }
 
-        DeviceStorage::Status fetch(const QString& serial,
+        DeviceStorage::Status fetch(const QString& device,
                                     const QString& name,
                                     const QByteArray& pin,
                                     QByteArray* data,
@@ -276,14 +392,14 @@ namespace
                                     int* pinTries) override
         {
             yubiblob_session_t* handle = nullptr;
-            auto status = session(serial, &handle, error);
+            auto status = session(device, &handle, error);
             if (status != DeviceStorage::Ok) {
                 return status;
             }
             uint8_t* content = nullptr;
             size_t len = 0;
             const auto blob = name.toUtf8();
-            status = done(serial,
+            status = done(device,
                           check(yubiblob_fetch(handle,
                                                blob.constData(),
                                                reinterpret_cast<const uint8_t*>(pin.constData()),
@@ -300,10 +416,10 @@ namespace
         }
 
         DeviceStorage::Status
-        fetchUnencrypted(const QString& serial, const QString& name, QByteArray* data, QString* error) override
+        fetchUnencrypted(const QString& device, const QString& name, QByteArray* data, QString* error) override
         {
             yubiblob_session_t* handle = nullptr;
-            auto status = session(serial, &handle, error);
+            auto status = session(device, &handle, error);
             if (status != DeviceStorage::Ok) {
                 return status;
             }
@@ -311,7 +427,7 @@ namespace
             size_t len = 0;
             yubiblob_signature_t verdict{};
             const auto blob = name.toUtf8();
-            status = done(serial,
+            status = done(device,
                           check(yubiblob_fetch_unencrypted(handle, blob.constData(), &content, &len, &verdict), error));
             if (status == DeviceStorage::Ok) {
                 *data = QByteArray(reinterpret_cast<const char*>(content), static_cast<qsizetype>(len));
@@ -320,7 +436,7 @@ namespace
             return status;
         }
 
-        DeviceStorage::Status store(const QString& serial,
+        DeviceStorage::Status store(const QString& device,
                                     const QString& name,
                                     const QByteArray& data,
                                     bool encrypt,
@@ -330,14 +446,14 @@ namespace
                                     int* pinTries) override
         {
             yubiblob_session_t* handle = nullptr;
-            auto status = session(serial, &handle, error);
+            auto status = session(device, &handle, error);
             if (status != DeviceStorage::Ok) {
                 return status;
             }
             const auto blob = name.toUtf8();
             const uint32_t flags =
                 (encrypt ? YUBIBLOB_STORE_ENCRYPT : 0) | (ifUnchanged ? YUBIBLOB_STORE_IF_UNCHANGED : 0);
-            return done(serial,
+            return done(device,
                         check(yubiblob_store(handle,
                                              blob.constData(),
                                              reinterpret_cast<const uint8_t*>(data.constData()),
@@ -349,19 +465,19 @@ namespace
                               pinTries));
         }
 
-        DeviceStorage::Status remove(const QString& serial,
+        DeviceStorage::Status remove(const QString& device,
                                      const QString& name,
                                      const QByteArray& pin,
                                      QString* error,
                                      int* pinTries) override
         {
             yubiblob_session_t* handle = nullptr;
-            auto status = session(serial, &handle, error);
+            auto status = session(device, &handle, error);
             if (status != DeviceStorage::Ok) {
                 return status;
             }
             const auto blob = name.toUtf8();
-            return done(serial,
+            return done(device,
                         check(yubiblob_remove(handle,
                                               blob.constData(),
                                               0,
@@ -369,6 +485,14 @@ namespace
                                               static_cast<size_t>(pin.size())),
                               error,
                               pinTries));
+        }
+
+        void forgetManagementKey(const QString& device) override
+        {
+            // Without a session, nothing is cached.
+            if (auto known = m_sessions.constFind(device); known != m_sessions.constEnd()) {
+                yubiblob_forget_management_key(*known);
+            }
         }
 
     private:
@@ -388,41 +512,49 @@ namespace
             }
         }
 
-        /// The YubiKey's snapshot session, opened (which reads the store)
-        /// if there is none.
-        DeviceStorage::Status session(const QString& serial, yubiblob_session_t** handle, QString* error)
+        bool compatible(QString* error) const
         {
             if (!m_compatible) {
                 *error = tr("This libyubiblob (%1) is not the version KeePassYB was built with.")
                              .arg(QString::fromUtf8(yubiblob_version()));
+            }
+            return m_compatible;
+        }
+
+        /// The device's snapshot session, opened (which reads the store) if
+        /// there is none.
+        DeviceStorage::Status session(const QString& device, yubiblob_session_t** handle, QString* error)
+        {
+            if (!compatible(error)) {
                 return DeviceStorage::NotAvailable;
             }
-            if (auto known = m_sessions.constFind(serial); known != m_sessions.constEnd()) {
+            if (auto known = m_sessions.constFind(device); known != m_sessions.constEnd()) {
                 *handle = *known;
                 return DeviceStorage::Ok;
             }
-            // The serial as text: a YubiKey's number or an eToken's printed
-            // serial (libyubiblob 0.6, yb spec 0054).
-            const auto text = serial.toUtf8();
-            auto status = check(yubiblob_open_serial(serial.isEmpty() ? nullptr : text.constData(),
-                                                     YUBIBLOB_OPEN_SNAPSHOT,
+            // `<family>/<serial>`, as libyubiblob 0.7 takes it (yb spec 0056
+            // S1); the session keeps the management key once unwrapped (S5).
+            const auto text = device.toUtf8();
+            auto status = check(yubiblob_open_serial(device.isEmpty() ? nullptr : text.constData(),
+                                                     YUBIBLOB_OPEN_SNAPSHOT | YUBIBLOB_OPEN_CACHE_MANAGEMENT_KEY,
                                                      handle),
                                 error);
             if (status == DeviceStorage::Ok) {
                 yubiblob_set_touch_callback(*handle, &YubiblobBackend::touched, this);
                 yubiblob_set_touched_callback(*handle, &YubiblobBackend::touchOver, this);
-                m_sessions.insert(serial, *handle);
+                m_sessions.insert(device, *handle);
             }
             return status;
         }
 
-        /// After a call: a session whose YubiKey is gone (or changed) is
-        /// closed; the next call opens a new one.
-        DeviceStorage::Status done(const QString& serial, DeviceStorage::Status status)
+        /// After a call: a session whose device is gone (or changed) is
+        /// closed, which drops its management key; the next call opens a new
+        /// one.
+        DeviceStorage::Status done(const QString& device, DeviceStorage::Status status)
         {
             if (status == DeviceStorage::NoDevice || status == DeviceStorage::CardRemoved
                 || status == DeviceStorage::NoStore || status == DeviceStorage::SeveralDevices) {
-                if (auto it = m_sessions.find(serial); it != m_sessions.end()) {
+                if (auto it = m_sessions.find(device); it != m_sessions.end()) {
                     yubiblob_close(*it);
                     m_sessions.erase(it);
                 }
@@ -442,7 +574,7 @@ namespace
         }
 
         bool m_compatible = false;
-        /// Snapshot sessions by serial (empty: the only YubiKey).
+        /// Snapshot sessions by device (`<family>/<serial>`).
         QHash<QString, yubiblob_session_t*> m_sessions;
     };
 #else
@@ -450,6 +582,10 @@ namespace
     class UnavailableBackend : public DeviceStorage::Backend
     {
     public:
+        DeviceStorage::Status listDevices(QList<DeviceStorage::Device>*, QString* error) override
+        {
+            return unavailable(error);
+        }
         DeviceStorage::Status refresh(const QString&, QString* error) override
         {
             return unavailable(error);
@@ -481,11 +617,14 @@ namespace
         {
             return unavailable(error);
         }
+        void forgetManagementKey(const QString&) override
+        {
+        }
 
     private:
         static DeviceStorage::Status unavailable(QString* error)
         {
-            *error = tr("This KeePassYB was built without YubiKey storage (libyubiblob).");
+            *error = tr("This KeePassYB was built without security key storage (libyubiblob).");
             return DeviceStorage::NotAvailable;
         }
     };
@@ -512,29 +651,79 @@ DeviceStorage* DeviceStorage::instance()
     return &storage;
 }
 
+QString DeviceStorage::Device::id() const
+{
+    return familyToken(family) + "/" + serial;
+}
+
+QString DeviceStorage::Device::name() const
+{
+    return familyName(family) + " " + serial;
+}
+
+QString DeviceStorage::Device::title() const
+{
+    return label.isEmpty() ? name() : QString("%1 (%2)").arg(name(), label);
+}
+
 bool DeviceStorage::isDeviceLocation(const QString& location)
 {
     return location.startsWith(kScheme);
 }
 
-QString DeviceStorage::location(const QString& serial, const QString& blob)
+bool DeviceStorage::isOldLocation(const QString& location)
 {
-    return kScheme + serial + "/" + blob;
+    return location.startsWith(kOldScheme);
 }
 
-bool DeviceStorage::parse(const QString& location, QString* serial, QString* blob)
+QString DeviceStorage::oldLocationMessage()
+{
+    return tr("This location uses the old \"yubikey:\" form; open the vault again from the security key.");
+}
+
+QString DeviceStorage::location(const QString& device, const QString& blob)
+{
+    return kScheme + device + "/" + blob;
+}
+
+bool DeviceStorage::parse(const QString& location, QString* device, QString* blob)
 {
     if (!isDeviceLocation(location)) {
         return false;
     }
-    auto rest = location.mid(kScheme.size());
-    auto slash = rest.indexOf('/');
-    if (slash < 0 || slash == rest.size() - 1) {
+    // `<family>/<serial>/<vault>`: no part contains a slash (yb spec 0056
+    // S1).
+    const auto parts = location.mid(kScheme.size()).split('/');
+    Family family;
+    if (parts.size() != 3 || !familyFromToken(parts[0], &family) || parts[1].isEmpty() || parts[2].isEmpty()) {
         return false;
     }
-    *serial = rest.left(slash);
-    *blob = rest.mid(slash + 1);
+    *device = parts[0] + "/" + parts[1];
+    *blob = parts[2];
     return true;
+}
+
+QString DeviceStorage::deviceName(const QString& device)
+{
+    Family family;
+    if (!familyFromToken(device.section('/', 0, 0), &family)) {
+        return device;
+    }
+    return familyName(family) + " " + device.section('/', 1);
+}
+
+QString DeviceStorage::describeLocation(const QString& location)
+{
+    QString device, blob;
+    if (!parse(location, &device, &blob)) {
+        return location;
+    }
+    return tr("%1 on %2").arg(blob, deviceName(device));
+}
+
+QString DeviceStorage::keyFileName(const QString& blob)
+{
+    return stem(blob) + ".keyx";
 }
 
 QString DeviceStorage::vaultName(const QString& input)
@@ -556,12 +745,13 @@ DeviceStorage::describe(Status status, const QString& detail, const QString& blo
     const auto pq = kind == StoreKind::PostQuantum;
     switch (status) {
     case NotFound:
-        return tr("%1 is not on the YubiKey.").arg(blob);
+        return tr("%1 is not on the security key.").arg(blob);
     case StoreFull:
-        return tr("Not enough room on the YubiKey to save %1: it needs room for a second copy while saving.").arg(blob);
+        return tr("Not enough room on the security key to save %1: it needs room for a second copy while saving.")
+            .arg(blob);
     case CardFull:
-        return tr("The YubiKey's memory ran out while saving %1: the previous version is kept. Make room on "
-                  "the YubiKey, then save again.")
+        return tr("The security key's memory ran out while saving %1: the previous version is kept. Make room on "
+                  "the security key, then save again.")
             .arg(blob);
     case WrongPin:
         if (pq) {
@@ -570,34 +760,34 @@ DeviceStorage::describe(Status status, const QString& detail, const QString& blo
         return pinTries >= 0 ? tr("Wrong PIN (%1 tries left).").arg(pinTries) : tr("Wrong PIN.");
     case PinBlocked:
         if (pq) {
-            return tr("The YubiKey's FIDO2 PIN is blocked: only a FIDO2 reset clears it, and it destroys the "
-                      "YubiKey's encrypted blobs.");
+            return tr("The security key's FIDO2 PIN is blocked: only a FIDO2 reset clears it, and it destroys the "
+                      "security key's encrypted blobs.");
         }
-        return tr("The YubiKey's PIN is blocked; unblock it with the PUK (e.g. ykman piv access unblock-pin).");
+        return tr("The security key's PIV PIN is blocked; unblock it with the PUK.");
     case NoDevice:
-        return tr("No YubiKey found.");
+        return tr("No security key found.");
     case SeveralDevices:
-        return tr("Several YubiKeys are connected: choose one by its serial number.");
+        return tr("Several security keys are connected: choose one.");
     case NoStore:
-        return tr("This YubiKey is not set up for yb (yb format).");
+        return tr("This security key is not set up for yb (yb format).");
     case Corrupted:
-        return tr("%1 on the YubiKey is corrupted or was tampered with: it was not read.").arg(blob);
+        return tr("%1 on the security key is corrupted or was tampered with: it was not read.").arg(blob);
     case Tampered:
-        return tr("%1 failed the YubiKey's integrity check (its seal, or the management key: the YubiKey's PIV "
+        return tr("%1 failed the security key's integrity check (its seal, or the management key: its PIV "
                   "application may have been reset): nothing was read or written.")
             .arg(blob);
     case NoTouch:
-        return tr("The YubiKey was not touched in time.");
+        return tr("The security key was not touched in time.");
     case FewPinAttempts:
         return tr("Only 3 FIDO2 PIN attempts or fewer are left: KeePassYB does not try the PIN, as a blocked "
                   "FIDO2 PIN cannot be unblocked.");
     case Replug:
-        return tr("Three wrong FIDO2 PINs in a row: unplug the YubiKey and plug it back in.");
+        return tr("Three wrong FIDO2 PINs in a row: unplug the security key and plug it back in.");
     case NoCredential:
-        return tr("The YubiKey's FIDO2 application was reset: the store's credential is gone.");
+        return tr("The security key's FIDO2 application was reset: the store's credential is gone.");
     case NoFido2Access:
-        return tr("The YubiKey's FIDO2 side cannot be reached (FIDO application disabled, or no access to the "
-                  "device).");
+        return tr("The security key's FIDO2 side cannot be reached (FIDO application disabled, or no access to "
+                  "the device).");
     default:
         return detail;
     }
@@ -626,14 +816,14 @@ void DeviceStorage::onGuiThread(const std::function<void()>& f) const
     }
 }
 
-bool DeviceStorage::pinFor(const QString& serial, StoreKind kind, QByteArray* pin, QString* error)
+bool DeviceStorage::pinFor(const QString& device, StoreKind kind, QByteArray* pin, QString* error)
 {
-    if (!m_pins.contains(serial)) {
+    if (!m_pins.contains(device)) {
         QString entered;
         if (m_pinPrompt) {
             QElapsedTimer waited;
             waited.start();
-            prompt([&] { entered = m_pinPrompt(serial, kind); });
+            prompt([&] { entered = m_pinPrompt(deviceName(device), kind); });
             if (m_op) {
                 m_op->addPinWait(waited.elapsed());
             }
@@ -642,22 +832,22 @@ bool DeviceStorage::pinFor(const QString& serial, StoreKind kind, QByteArray* pi
                                                .arg(waited.elapsed());
         }
         if (entered.isNull()) {
-            *error = tr("The YubiKey's %1 is needed.").arg(pinName(kind));
+            *error = tr("The security key's %1 is needed.").arg(pinName(kind));
             return false;
         }
-        setPin(serial, entered);
+        setPin(device, entered);
     }
-    *pin = m_pins.value(serial);
+    *pin = m_pins.value(device);
     return true;
 }
 
-bool DeviceStorage::kindOf(const QString& serial, StoreKind* kind, QString* error)
+bool DeviceStorage::kindOf(const QString& device, StoreKind* kind, QString* error)
 {
     // From the snapshot (yb spec 0050 S1).
     QString detail;
     QElapsedTimer asked;
     asked.start();
-    auto status = m_backend->storeKind(serial, kind, &detail);
+    auto status = m_backend->storeKind(device, kind, &detail);
     qCInfo(lcYubiKey).noquote() << QString("store kind: status %1 in %2 ms").arg(status).arg(asked.elapsed());
     if (status != Ok) {
         *error = describe(status, detail, {}, -1, StoreKind::Legacy);
@@ -666,13 +856,13 @@ bool DeviceStorage::kindOf(const QString& serial, StoreKind* kind, QString* erro
     return true;
 }
 
-bool DeviceStorage::listing(const QString& serial, QList<BlobInfo>* blobs, Status* status, QString* error)
+bool DeviceStorage::listing(const QString& device, QList<BlobInfo>* blobs, Status* status, QString* error)
 {
     // From the snapshot (yb spec 0050 S1).
     QString detail;
     QElapsedTimer listed;
     listed.start();
-    *status = m_backend->list(serial, blobs, &detail);
+    *status = m_backend->list(device, blobs, &detail);
     qCInfo(lcYubiKey).noquote() << QString("list: status %1 in %2 ms").arg(*status).arg(listed.elapsed());
     if (*status != Ok) {
         *error = describe(*status, detail, {}, -1, StoreKind::Legacy);
@@ -681,12 +871,12 @@ bool DeviceStorage::listing(const QString& serial, QList<BlobInfo>* blobs, Statu
     return true;
 }
 
-bool DeviceStorage::refreshImpl(const QString& serial, QString* error)
+bool DeviceStorage::refreshImpl(const QString& device, QString* error)
 {
     QString detail;
     QElapsedTimer asked;
     asked.start();
-    const auto status = m_backend->refresh(serial, &detail);
+    const auto status = m_backend->refresh(device, &detail);
     qCInfo(lcYubiKey).noquote() << QString("refresh: status %1 in %2 ms").arg(status).arg(asked.elapsed());
     if (status != Ok) {
         if (error) {
@@ -697,10 +887,10 @@ bool DeviceStorage::refreshImpl(const QString& serial, QString* error)
     return true;
 }
 
-bool DeviceStorage::find(const QString& serial, const QString& blob, BlobInfo* info, Status* status, QString* error)
+bool DeviceStorage::find(const QString& device, const QString& blob, BlobInfo* info, Status* status, QString* error)
 {
     QList<BlobInfo> blobs;
-    if (!listing(serial, &blobs, status, error)) {
+    if (!listing(device, &blobs, status, error)) {
         return false;
     }
     for (const auto& b : blobs) {
@@ -714,7 +904,7 @@ bool DeviceStorage::find(const QString& serial, const QString& blob, BlobInfo* i
     return false;
 }
 
-bool DeviceStorage::fetch(const QString& serial,
+bool DeviceStorage::fetch(const QString& device,
                           const QString& blob,
                           StoreKind kind,
                           QByteArray* data,
@@ -722,17 +912,17 @@ bool DeviceStorage::fetch(const QString& serial,
                           Status* status)
 {
     QByteArray pin;
-    if (!pinFor(serial, kind, &pin, error)) {
+    if (!pinFor(device, kind, &pin, error)) {
         *status = Internal;
         return false;
     }
     QString detail;
     int tries = -1;
-    *status = m_backend->fetch(serial, blob, pin, data, &detail, &tries);
+    *status = m_backend->fetch(device, blob, pin, data, &detail, &tries);
     pin.fill('\0');
     if (*status != Ok) {
         if (*status == WrongPin || *status == PinBlocked || *status == Replug || *status == FewPinAttempts) {
-            forgetPin(serial);
+            forgetPin(device);
         }
         *error = describe(*status, detail, blob, tries, kind);
         return false;
@@ -740,7 +930,7 @@ bool DeviceStorage::fetch(const QString& serial,
     return true;
 }
 
-bool DeviceStorage::readUnverified(const QString& serial,
+bool DeviceStorage::readUnverified(const QString& device,
                                    const QString& blob,
                                    const QString& reason,
                                    QByteArray* data,
@@ -748,7 +938,7 @@ bool DeviceStorage::readUnverified(const QString& serial,
 {
     QByteArray bytes;
     QString detail;
-    auto status = m_backend->fetchUnencrypted(serial, blob, &bytes, &detail);
+    auto status = m_backend->fetchUnencrypted(device, blob, &bytes, &detail);
     if (status != Ok) {
         *error = describe(status, detail, blob, -1, StoreKind::PostQuantum);
         return false;
@@ -768,21 +958,21 @@ bool DeviceStorage::readUnverified(const QString& serial,
 
 bool DeviceStorage::readImpl(const QString& location, QByteArray* data, QString* error, bool mayAskPin)
 {
-    QString serial, blob;
-    if (!parse(location, &serial, &blob)) {
+    QString device, blob;
+    if (!parse(location, &device, &blob)) {
         *error = tr("Not a device location: %1").arg(location);
         return false;
     }
     OpLog op(this,
              "read",
              blob,
-             tr("Reading %1 from the YubiKey…").arg(blob),
-             tr("Touch your YubiKey to read %1.").arg(blob));
+             tr("Reading %1 from the security key…").arg(blob),
+             touchPrompt(device, tr("read %1").arg(blob)));
     BlobInfo info;
     Status status;
-    if (!find(serial, blob, &info, &status, error)) {
+    if (!find(device, blob, &info, &status, error)) {
         // Perhaps stored since the snapshot: look again (yb spec 0050 S1).
-        if (status != NotFound || !refreshImpl(serial, nullptr) || !find(serial, blob, &info, &status, error)) {
+        if (status != NotFound || !refreshImpl(device, nullptr) || !find(device, blob, &info, &status, error)) {
             return false;
         }
     }
@@ -790,11 +980,11 @@ bool DeviceStorage::readImpl(const QString& location, QByteArray* data, QString*
     auto cached = m_cache.constFind(location);
     if (cached != m_cache.constEnd() && cached->fingerprint == current) {
         *data = cached->data;
-        op.outcome("cached, unchanged on the YubiKey");
+        op.outcome("cached, unchanged on the security key");
         return true;
     }
     StoreKind kind;
-    if (!kindOf(serial, &kind, error)) {
+    if (!kindOf(device, &kind, error)) {
         return false;
     }
 
@@ -802,7 +992,7 @@ bool DeviceStorage::readImpl(const QString& location, QByteArray* data, QString*
     // checked without it.
     if (!info.encrypted && kind == StoreKind::Legacy) {
         QString detail;
-        status = m_backend->fetchUnencrypted(serial, blob, data, &detail);
+        status = m_backend->fetchUnencrypted(device, blob, data, &detail);
         if (status != Ok) {
             *error = describe(status, detail, blob, -1, kind);
             return false;
@@ -815,11 +1005,11 @@ bool DeviceStorage::readImpl(const QString& location, QByteArray* data, QString*
     // A KDBX 4 vault of a post-quantum store needs no PIN either (yb spec
     // 0047 S4): it is read with its checksum only, as KDBX 4 checks its own
     // integrity (an HMAC per block, keyed by the master password).  A KDBX
-    // 3.1 vault, whose own check is weaker, keeps the YubiKey's full check.
+    // 3.1 vault, whose own check is weaker, keeps the device's full check.
     if (!info.encrypted && kind == StoreKind::PostQuantum) {
         QByteArray bytes;
         QString detail;
-        status = m_backend->fetchUnencrypted(serial, blob, &bytes, &detail);
+        status = m_backend->fetchUnencrypted(device, blob, &bytes, &detail);
         if (status != Ok) {
             *error = describe(status, detail, blob, -1, kind);
             return false;
@@ -834,21 +1024,21 @@ bool DeviceStorage::readImpl(const QString& location, QByteArray* data, QString*
         qCInfo(lcYubiKey).noquote() << QString("%1 is KDBX 3.1: read again with the full check").arg(blob);
     }
 
-    if (!mayAskPin && !m_pins.contains(serial)) {
-        *error = tr("%1 is read from the YubiKey when unlocking.").arg(blob);
+    if (!mayAskPin && !m_pins.contains(device)) {
+        *error = tr("%1 is read from the security key when unlocking.").arg(blob);
         return false;
     }
-    if (!fetch(serial, blob, kind, data, error, &status)) {
-        // A locked YubiKey: an unencrypted vault of a post-quantum store can
+    if (!fetch(device, blob, kind, data, error, &status)) {
+        // A locked device: an unencrypted vault of a post-quantum store can
         // still be read, with its checksum only, if the user agrees.
         if (!(kind == StoreKind::PostQuantum && !info.encrypted && isLocked(status))) {
             return false;
         }
         const auto reason = *error;
-        if (!readUnverified(serial, blob, reason, data, error)) {
+        if (!readUnverified(device, blob, reason, data, error)) {
             return false;
         }
-        op.outcome("read with the checksum only (locked YubiKey, user agreed)");
+        op.outcome("read with the checksum only (locked security key, user agreed)");
     } else {
         op.outcome(kind == StoreKind::PostQuantum ? "read with the FIDO2 PIN" : "read with the PIN");
     }
@@ -865,50 +1055,55 @@ bool DeviceStorage::writeImpl(const QString& location,
     if (result) {
         *result = Internal;
     }
-    QString serial, blob;
-    if (!parse(location, &serial, &blob)) {
+    QString device, blob;
+    if (!parse(location, &device, &blob)) {
         *error = tr("Not a device location: %1").arg(location);
         return false;
     }
-    OpLog op(
-        this, "write", blob, tr("Saving %1 to the YubiKey…").arg(blob), tr("Touch your YubiKey to save %1.").arg(blob));
+    OpLog op(this,
+             "write",
+             blob,
+             tr("Saving %1 to the security key…").arg(blob),
+             touchPrompt(device, tr("save %1").arg(blob)));
     StoreKind kind;
-    if (!kindOf(serial, &kind, error)) {
+    if (!kindOf(device, &kind, error)) {
         return false;
     }
     // A vault stored encrypted by an older version is rewritten unencrypted.
     BlobInfo previous;
     Status status;
     QString ignored;
-    const bool wasEncrypted = find(serial, blob, &previous, &status, &ignored) && previous.encrypted;
+    const bool wasEncrypted = find(device, blob, &previous, &status, &ignored) && previous.encrypted;
 
     QByteArray pin;
-    if (!pinFor(serial, kind, &pin, error)) {
+    if (!pinFor(device, kind, &pin, error)) {
         return false;
     }
     QString detail;
     int tries = -1;
-    // Unencrypted: the vault is encrypted by its master key, and a locked
-    // YubiKey must not lock the user out of it.
-    status = m_backend->store(serial, blob, data, false, ifUnchanged, pin, &detail, &tries);
+    // Unencrypted: the vault is encrypted by its KeePass key (its master
+    // password, or its key file, yb spec 0056 S3), and a locked device must
+    // not lock the user out of it.  With the session's cached management
+    // key, it takes no touch (S5).
+    status = m_backend->store(device, blob, data, false, ifUnchanged, pin, &detail, &tries);
     pin.fill('\0');
     if (result) {
         *result = status;
     }
     if (status != Ok) {
-        if (status == WrongPin || status == PinBlocked || status == Replug || status == FewPinAttempts) {
-            forgetPin(serial);
+        if (isPinFailure(status)) {
+            forgetPin(device);
         }
         if (status == Changed) {
-            *error = tr("%1 was changed on the YubiKey since it was opened: nothing was written.").arg(blob);
-            op.outcome("changed on the YubiKey since read: not written");
+            *error = tr("%1 was changed on the security key since it was opened: nothing was written.").arg(blob);
+            op.outcome("changed on the security key since read: not written");
         } else {
             *error = describe(status, detail, blob, tries, kind);
         }
         return false;
     }
     BlobInfo info;
-    const auto fingerprint = find(serial, blob, &info, &status, &ignored)
+    const auto fingerprint = find(device, blob, &info, &status, &ignored)
                                  ? QByteArray::number(info.generation) + ":" + QByteArray::number(info.size)
                                  : QByteArray();
     m_cache.insert(location, {data, fingerprint});
@@ -916,19 +1111,19 @@ bool DeviceStorage::writeImpl(const QString& location,
     if (wasEncrypted && !m_toldUnencrypted.contains(location) && m_notice) {
         m_toldUnencrypted.insert(location);
         const auto message =
-            tr("%1 is now stored unencrypted on the YubiKey: it stays encrypted by its master password, and a "
-               "locked YubiKey can no longer lock you out of it.")
+            tr("%1 is now stored unencrypted on the security key: it stays encrypted by its master password, "
+               "and a locked security key can no longer lock you out of it.")
                 .arg(blob);
         onGuiThread([&] { m_notice(message); });
     }
     return true;
 }
 
-QStringList DeviceStorage::listVaultsImpl(const QString& serial, QString* error, Status* status)
+QStringList DeviceStorage::listVaultsImpl(const QString& device, QString* error, Status* status)
 {
     QList<BlobInfo> blobs;
     Status result;
-    const bool listed = listing(serial, &blobs, &result, error);
+    const bool listed = listing(device, &blobs, &result, error);
     if (status) {
         *status = result;
     }
@@ -945,185 +1140,178 @@ QStringList DeviceStorage::listVaultsImpl(const QString& serial, QString* error,
     return vaults;
 }
 
-bool DeviceStorage::passwordUsable(const QString& serial, const BlobInfo& passwd, QString* reason)
+bool DeviceStorage::hasKeyFileImpl(const QString& location)
+{
+    QString device, blob, error;
+    BlobInfo info;
+    Status status;
+    return parse(location, &device, &blob) && find(device, keyFileName(blob), &info, &status, &error);
+}
+
+bool DeviceStorage::canUseKeyFileImpl(const QString& location)
 {
 #ifdef Q_OS_WIN
-    Q_UNUSED(serial)
-    Q_UNUSED(passwd)
-    *reason = tr("post-quantum stores are not supported on Windows yet");
+    // Not until post-quantum stores work on Windows (yb spec 0041 phase 2).
+    Q_UNUSED(location)
     return false;
 #else
+    // A legacy store's blobs use classical encryption: its vaults keep the
+    // master password (yb spec 0056 Non-goals).
+    QString device, blob, error;
     StoreKind kind;
-    QString error;
-    if (!kindOf(serial, &kind, &error)) {
-        *reason = error;
-        return false;
-    }
-    if (!passwd.encrypted) {
-        *reason = tr("it is stored unencrypted: anyone holding the YubiKey can read it");
-        return false;
-    }
-    if (kind != StoreKind::PostQuantum) {
-        *reason = tr("it is in a legacy store, encrypted with classical cryptography");
-        return false;
-    }
-    return true;
+    return parse(location, &device, &blob) && kindOf(device, &kind, &error) && kind == StoreKind::PostQuantum;
 #endif
 }
 
-bool DeviceStorage::hasStoredPasswordImpl(const QString& location)
+bool DeviceStorage::readKeyFileImpl(const QString& location, const QString& name, QByteArray* keyFile, QString* error)
 {
-    QString serial, blob, error, reason;
-    BlobInfo info;
-    Status status;
-    return parse(location, &serial, &blob) && find(serial, stem(blob) + ".passwd", &info, &status, &error)
-           && passwordUsable(serial, info, &reason);
-}
-
-QString DeviceStorage::ignoredPasswordReasonImpl(const QString& location)
-{
-    QString serial, blob, error, reason;
-    BlobInfo info;
-    Status status;
-    if (!parse(location, &serial, &blob) || !find(serial, stem(blob) + ".passwd", &info, &status, &error)
-        || passwordUsable(serial, info, &reason)) {
-        return {};
-    }
-    return tr("%1 on this YubiKey is not used: %2.").arg(stem(blob) + ".passwd", reason);
-}
-
-bool DeviceStorage::readPasswordImpl(const QString& location, QString* password, QString* error)
-{
-    QString serial, blob;
-    if (!parse(location, &serial, &blob)) {
+    QString device, blob;
+    if (!parse(location, &device, &blob)) {
         *error = tr("Not a device location: %1").arg(location);
         return false;
     }
-    password->clear();
-    const auto passwd = stem(blob) + ".passwd";
     OpLog op(this,
-             "read stored password",
-             passwd,
-             tr("Reading the master password from the YubiKey…"),
-             tr("Touch your YubiKey to read the master password kept on it."));
+             "read key file",
+             name,
+             tr("Reading the key file of %1 from the security key…").arg(blob),
+             touchPrompt(device, tr("unlock %1").arg(blob)));
     BlobInfo info;
     Status status;
-    if (!find(serial, passwd, &info, &status, error)) {
-        if (status == NotFound) {
-            // No stored master password: nothing to read.
-            error->clear();
-            op.outcome("none");
-            return true;
-        }
+    if (!find(device, name, &info, &status, error)) {
         return false;
     }
-    QString reason;
-    if (!passwordUsable(serial, info, &reason)) {
-        // Not safe to use: KeePassYB asks for the master password.
-        op.outcome("not used: " + reason);
-        return true;
-    }
-    QByteArray bytes;
-    if (!fetch(serial, passwd, StoreKind::PostQuantum, &bytes, error, &status)) {
+    // Used only encrypted, in a post-quantum store: otherwise anyone holding
+    // the device could read it, now or with a future quantum computer.
+    if (!canUseKeyFileImpl(location) || !info.encrypted) {
+        *error = tr("%1 on the security key is not used: a key file is kept only encrypted, in a quantum-safe "
+                    "store.")
+                     .arg(name);
+        op.outcome("not used: unencrypted, or a legacy store");
         return false;
     }
-    // A password typed into `yb store` may end with a newline.
-    if (bytes.endsWith('\n')) {
-        bytes.chop(1);
+    // One FIDO2 assertion: the key file, and the management key, kept by
+    // the session (yb spec 0056 S4, S5).
+    if (!fetch(device, name, StoreKind::PostQuantum, keyFile, error, &status)) {
+        return false;
     }
-    *password = QString::fromUtf8(bytes);
-    bytes.fill('\0');
     op.outcome("read with the FIDO2 PIN");
     return true;
 }
 
-bool DeviceStorage::removePasswordImpl(const QString& location, QString* error)
+bool DeviceStorage::storeBlob(const QString& device,
+                              const QString& name,
+                              const QByteArray& data,
+                              bool encrypt,
+                              const QString& shown,
+                              const QString& touch,
+                              QString* error)
 {
-    QString serial, blob;
+    OpLog op(this, "store", name, shown, touch);
     StoreKind kind;
-    if (!parse(location, &serial, &blob) || !kindOf(serial, &kind, error)) {
+    if (!kindOf(device, &kind, error)) {
         return false;
     }
     QByteArray pin;
-    if (!pinFor(serial, kind, &pin, error)) {
+    if (!pinFor(device, kind, &pin, error)) {
         return false;
     }
-    const auto passwd = stem(blob) + ".passwd";
-    OpLog op(this,
-             "remove stored password",
-             passwd,
-             tr("Deleting %1 from the YubiKey…").arg(passwd),
-             tr("Touch your YubiKey to delete the master password kept on it."));
     QString detail;
     int tries = -1;
-    auto status = m_backend->remove(serial, passwd, pin, &detail, &tries);
+    const auto status = m_backend->store(device, name, data, encrypt, false, pin, &detail, &tries);
     pin.fill('\0');
     if (status != Ok) {
-        if (status == WrongPin || status == PinBlocked || status == Replug || status == FewPinAttempts) {
-            forgetPin(serial);
+        if (isPinFailure(status)) {
+            forgetPin(device);
         }
-        *error = describe(status, detail, passwd, tries, kind);
+        *error = describe(status, detail, name, tries, kind);
+        return false;
+    }
+    op.outcome(encrypt ? "stored, encrypted" : "stored");
+    return true;
+}
+
+bool DeviceStorage::removeBlob(const QString& device, const QString& name, QString* error)
+{
+    // Not there: nothing to remove.
+    BlobInfo info;
+    Status status;
+    QString ignored;
+    if (!find(device, name, &info, &status, &ignored)) {
+        if (status == NotFound) {
+            return true;
+        }
+        *error = ignored;
+        return false;
+    }
+    OpLog op(this,
+             "remove",
+             name,
+             tr("Deleting %1 from the security key…").arg(name),
+             touchPrompt(device, tr("delete %1").arg(name)));
+    StoreKind kind;
+    if (!kindOf(device, &kind, error)) {
+        return false;
+    }
+    QByteArray pin;
+    if (!pinFor(device, kind, &pin, error)) {
+        return false;
+    }
+    QString detail;
+    int tries = -1;
+    status = m_backend->remove(device, name, pin, &detail, &tries);
+    pin.fill('\0');
+    if (status != Ok && status != NotFound) {
+        if (isPinFailure(status)) {
+            forgetPin(device);
+        }
+        *error = describe(status, detail, name, tries, kind);
         return false;
     }
     op.outcome("removed");
     return true;
 }
 
-bool DeviceStorage::canRememberPasswordImpl(const QString& location)
+void DeviceStorage::afterVaultWrite(const QString& location)
 {
-#ifdef Q_OS_WIN
-    Q_UNUSED(location)
-    return false;
-#else
-    QString serial, blob, error;
-    StoreKind kind;
-    return parse(location, &serial, &blob) && kindOf(serial, &kind, &error) && kind == StoreKind::PostQuantum;
-#endif
-}
-
-bool DeviceStorage::storePasswordImpl(const QString& location, const QString& password, QString* error)
-{
-    QString serial, blob;
-    if (!parse(location, &serial, &blob)) {
-        *error = tr("Not a device location: %1").arg(location);
-        return false;
+    auto it = m_afterWrite.constFind(location);
+    QString device, blob;
+    if (it == m_afterWrite.constEnd() || !parse(location, &device, &blob)) {
+        return;
     }
-    if (!canRememberPasswordImpl(location)) {
-        *error = tr("The master password is kept only on a YubiKey with a post-quantum store.");
-        return false;
+    const auto keyFile = it->keyFile;
+    QString error;
+    bool done;
+    if (!keyFile.isEmpty()) {
+        // The vault is written with the new key file: it replaces the old
+        // one, then the pending copy goes (yb spec 0056 S6).
+        done = storeBlob(device,
+                         keyFileName(blob),
+                         keyFile,
+                         true,
+                         tr("Saving the key file of %1 to the security key…").arg(blob),
+                         touchPrompt(device, tr("save the key file of %1").arg(blob)),
+                         &error)
+               && removeBlob(device, pendingKeyFileName(blob), &error);
+    } else {
+        // The vault is written with its master password: its key file goes.
+        done = removeBlob(device, keyFileName(blob), &error) && removeBlob(device, pendingKeyFileName(blob), &error);
     }
-    QByteArray pin;
-    if (!pinFor(serial, StoreKind::PostQuantum, &pin, error)) {
-        return false;
+    if (done) {
+        m_afterWrite.remove(location);
+        return;
     }
-    const auto passwd = stem(blob) + ".passwd";
-    OpLog op(this,
-             "store password",
-             passwd,
-             tr("Saving the master password to the YubiKey…"),
-             tr("Touch your YubiKey to keep the master password on it."));
-    auto bytes = password.toUtf8();
-    QString detail;
-    int tries = -1;
-    auto status = m_backend->store(serial, passwd, bytes, true, false, pin, &detail, &tries);
-    pin.fill('\0');
-    bytes.fill('\0');
-    if (status != Ok) {
-        if (status == WrongPin || status == PinBlocked || status == Replug || status == FewPinAttempts) {
-            forgetPin(serial);
-        }
-        *error = describe(status, detail, passwd, tries, StoreKind::PostQuantum);
-        return false;
-    }
-    op.outcome("stored, encrypted");
-    return true;
+    // Tried again at the next save; the vault opens meanwhile (with the
+    // pending key file, or its master password).
+    notify(tr("%1 is saved, but its key file on the security key could not be updated yet: %2 KeePassYB tries "
+              "again at the next save.")
+               .arg(blob, error));
 }
 
 template <typename F> auto DeviceStorage::offGui(F f) -> decltype(f())
 {
     const auto locked = [&] {
         QMutexLocker lock(&m_mutex);
-        // Every operation counts, for the saves that wait for the YubiKey
+        // Every operation counts, for the saves that wait for the device
         // to be quiet (yb spec 0051 S1).
         ++m_running;
         struct Done
@@ -1164,18 +1352,25 @@ bool DeviceStorage::write(const QString& location,
                           Status* status,
                           bool ifUnchanged)
 {
-    return offGui([&] { return writeImpl(location, data, error, status, ifUnchanged); });
+    return offGui([&] {
+        if (!writeImpl(location, data, error, status, ifUnchanged)) {
+            return false;
+        }
+        // A key file change that waited for this write (yb spec 0056 S6).
+        afterVaultWrite(location);
+        return true;
+    });
 }
 
-bool DeviceStorage::refresh(const QString& serial, QString* error)
+bool DeviceStorage::refresh(const QString& device, QString* error)
 {
     if (m_quitting) {
         return false;
     }
-    return offGui([&] { return refreshImpl(serial, error); });
+    return offGui([&] { return refreshImpl(device, error); });
 }
 
-QStringList DeviceStorage::listVaults(const QString& serial, QString* error, Status* status)
+QStringList DeviceStorage::listVaults(const QString& device, QString* error, Status* status)
 {
     if (m_quitting) {
         *error = tr(kQuitting);
@@ -1184,58 +1379,342 @@ QStringList DeviceStorage::listVaults(const QString& serial, QString* error, Sta
         }
         return {};
     }
-    return offGui([&] { return listVaultsImpl(serial, error, status); });
+    return offGui([&] { return listVaultsImpl(device, error, status); });
 }
 
-bool DeviceStorage::readPassword(const QString& location, QString* password, QString* error)
+QList<DeviceStorage::Device> DeviceStorage::listDevices(QString* error)
 {
-    password->clear();
     if (m_quitting) {
-        return true;
+        if (error) {
+            *error = tr(kQuitting);
+        }
+        return {};
     }
-    return offGui([&] { return readPasswordImpl(location, password, error); });
+    return offGui([&] {
+        QList<Device> devices;
+        QString detail;
+        QElapsedTimer asked;
+        asked.start();
+        const auto status = m_backend->listDevices(&devices, &detail);
+        qCInfo(lcYubiKey).noquote()
+            << QString("devices: status %1, %2 found in %3 ms").arg(status).arg(devices.size()).arg(asked.elapsed());
+        if (status != Ok) {
+            if (error) {
+                *error = describe(status, detail, {}, -1, StoreKind::Legacy);
+            }
+            return QList<Device>();
+        }
+        QList<Device> usable;
+        for (const auto& device : std::as_const(devices)) {
+            if (device.hasStore) {
+                usable << device;
+            }
+        }
+        return usable;
+    });
 }
 
-bool DeviceStorage::hasStoredPassword(const QString& location)
-{
-    return !m_quitting && offGui([&] { return hasStoredPasswordImpl(location); });
-}
-
-QString DeviceStorage::ignoredPasswordReason(const QString& location)
-{
-    return m_quitting ? QString() : offGui([&] { return ignoredPasswordReasonImpl(location); });
-}
-
-DeviceStorage::PasswordStatus DeviceStorage::passwordStatus(const QString& location)
+DeviceStorage::VaultStatus DeviceStorage::vaultStatus(const QString& location)
 {
     if (m_quitting) {
         return {};
     }
     // Every question answered from the snapshot.
     return offGui([&] {
-        PasswordStatus status;
-        status.used = hasStoredPasswordImpl(location);
-        if (!status.used) {
-            status.ignoredReason = ignoredPasswordReasonImpl(location);
-            status.canRemember = canRememberPasswordImpl(location);
+        VaultStatus status;
+        status.keyFile = hasKeyFileImpl(location);
+        status.canUseKeyFile = canUseKeyFileImpl(location);
+        QString device, blob, error;
+        BlobInfo info;
+        Status found;
+        // A `<vault>.passwd` is never read; the user is told once (yb spec
+        // 0056 S6).
+        if (parse(location, &device, &blob) && !m_toldObsoletePassword.contains(location)
+            && find(device, obsoletePasswordName(blob), &info, &found, &error)) {
+            m_toldObsoletePassword.insert(location);
+            status.obsoletePassword = true;
         }
         return status;
     });
 }
 
-bool DeviceStorage::removePassword(const QString& location, QString* error)
+bool DeviceStorage::hasKeyFile(const QString& location)
 {
-    return offGui([&] { return removePasswordImpl(location, error); });
+    return !m_quitting && offGui([&] { return hasKeyFileImpl(location); });
 }
 
-bool DeviceStorage::canRememberPassword(const QString& location)
+bool DeviceStorage::canUseKeyFile(const QString& location)
 {
-    return !m_quitting && offGui([&] { return canRememberPasswordImpl(location); });
+    return !m_quitting && offGui([&] { return canUseKeyFileImpl(location); });
 }
 
-bool DeviceStorage::storePassword(const QString& location, const QString& password, QString* error)
+QList<DeviceStorage::Device> DeviceStorage::keyFileDevices()
 {
-    return offGui([&] { return storePasswordImpl(location, password, error); });
+    QList<Device> devices;
+    for (const auto& device : listDevices()) {
+        if (device.hasStore && canUseKeyFile(location(device.id(), QStringLiteral("x.kdbx")))) {
+            devices << device;
+        }
+    }
+    return devices;
+}
+
+bool DeviceStorage::removeObsoletePassword(const QString& location, QString* error)
+{
+    QString device, blob;
+    if (!parse(location, &device, &blob)) {
+        *error = tr("Not a device location: %1").arg(location);
+        return false;
+    }
+    return offGui([&] { return removeBlob(device, obsoletePasswordName(blob), error); });
+}
+
+bool DeviceStorage::readKeyFile(const QString& location, QByteArray* keyFile, QString* error)
+{
+    QString device, blob;
+    if (!parse(location, &device, &blob)) {
+        *error = tr("Not a device location: %1").arg(location);
+        return false;
+    }
+    return offGui([&] { return readKeyFileImpl(location, keyFileName(blob), keyFile, error); });
+}
+
+bool DeviceStorage::saveRecoveryCopy(const QString& location, QString* error)
+{
+    QString device, blob;
+    QByteArray keyFile;
+    if (!parse(location, &device, &blob) || !readKeyFile(location, &keyFile, error)) {
+        return false;
+    }
+    const auto key = keyFromKeyFile(keyFile, error);
+    if (!key) {
+        keyFile.fill('\0');
+        return false;
+    }
+    auto raw = key->keys().first()->rawKey();
+    const auto hex = QString::fromLatin1(raw.toHex().toUpper());
+    raw.fill('\0');
+    bool copied = false;
+    if (m_recoveryCopyPrompt) {
+        prompt([&] { copied = m_recoveryCopyPrompt(blob, keyFile, hex); });
+    }
+    keyFile.fill('\0');
+    error->clear();
+    return copied;
+}
+
+QSharedPointer<Database> DeviceStorage::openWithKeyFile(const QString& location, QString* error, bool* rejected)
+{
+    *rejected = false;
+    QString device, blob;
+    if (!parse(location, &device, &blob)) {
+        *error = tr("Not a device location: %1").arg(location);
+        return {};
+    }
+    // Read a key file, then open the vault with it (a fresh database each
+    // time).  false: the key file could not be read.
+    const auto tryKeyFile = [&](const QString& name, QByteArray* keyFile, QSharedPointer<Database>* opened) {
+        if (!offGui([&] { return readKeyFileImpl(location, name, keyFile, error); })) {
+            return false;
+        }
+        const auto key = keyFromKeyFile(*keyFile, error);
+        if (!key) {
+            return false;
+        }
+        auto db = QSharedPointer<Database>::create();
+        QString openError;
+        if (db->open(location, key, &openError)) {
+            *opened = db;
+        } else {
+            *error = openError;
+        }
+        return true;
+    };
+
+    QByteArray keyFile;
+    QSharedPointer<Database> db;
+    if (!tryKeyFile(keyFileName(blob), &keyFile, &db)) {
+        return {};
+    }
+    keyFile.fill('\0');
+    if (db) {
+        // A pending key file left by an interrupted change that the vault
+        // does not use (the vault was not written with it, or the key file
+        // already replaced): it goes.
+        offGui([&] {
+            QString ignored;
+            if (!m_afterWrite.contains(location)) {
+                removeBlob(device, pendingKeyFileName(blob), &ignored);
+            }
+            return true;
+        });
+        return db;
+    }
+
+    // A change of key file interrupted once the vault was written with the
+    // new one: the pending key file opens it (yb spec 0056 S6), and then
+    // replaces the old one.
+    const bool pending = offGui([&] {
+        BlobInfo info;
+        Status status;
+        QString ignored;
+        return find(device, pendingKeyFileName(blob), &info, &status, &ignored);
+    });
+    if (pending) {
+        QString pendingError;
+        std::swap(*error, pendingError);
+        if (!tryKeyFile(pendingKeyFileName(blob), &keyFile, &db)) {
+            return {};
+        }
+        if (db) {
+            m_afterWrite.insert(location, {keyFile});
+            offGui([&] {
+                afterVaultWrite(location);
+                return true;
+            });
+            keyFile.fill('\0');
+            return db;
+        }
+        keyFile.fill('\0');
+    }
+
+    // Switched back to a master password, interrupted before the key file
+    // was deleted: the master password opens it.
+    *rejected = true;
+    *error =
+        tr("The key file kept on the security key does not open %1: unlock it with its master password.").arg(blob);
+    return {};
+}
+
+bool DeviceStorage::protectWithKeyFile(const QSharedPointer<Database>& db, const QString& location, QString* error)
+{
+    QString device, blob;
+    if (!parse(location, &device, &blob)) {
+        *error = tr("Not a device location: %1").arg(location);
+        return false;
+    }
+    if (!canUseKeyFile(location)) {
+        *error = tr("Only a vault in a quantum-safe store (not a legacy one) can be unlocked by the security key.");
+        return false;
+    }
+    QByteArray keyFile;
+    const auto key = makeKeyFile(blob, &keyFile, error);
+    const bool stored = key && storeKeyFile(location, keyFile, error);
+    keyFile.fill('\0');
+    if (!stored) {
+        return false;
+    }
+    db->setKey(key);
+    return true;
+}
+
+QSharedPointer<CompositeKey> DeviceStorage::makeKeyFile(const QString& vault, QByteArray* keyFile, QString* error)
+{
+    // KeePassXC's own key file (`.keyx`, KeePass key file format 2.0: 32
+    // random bytes and their hash), as FileKey::create writes it, in memory.
+    keyFile->clear();
+    {
+        QBuffer buffer(keyFile);
+        buffer.open(QIODevice::WriteOnly);
+        FileKey::createXMLv2(&buffer);
+    }
+    auto key = keyFromKeyFile(*keyFile, error);
+    if (!key) {
+        keyFile->fill('\0');
+        return {};
+    }
+    auto raw = key->keys().first()->rawKey();
+    const auto hex = QString::fromLatin1(raw.toHex().toUpper());
+    raw.fill('\0');
+
+    // The recovery copy, before anything is written (yb spec 0056 S3).
+    bool copied = false;
+    if (m_recoveryCopyPrompt) {
+        prompt([&] { copied = m_recoveryCopyPrompt(vault, *keyFile, hex); });
+    }
+    if (!copied) {
+        keyFile->fill('\0');
+        *error = tr("Nothing was written: without a recovery copy of the key file, losing or resetting the security "
+                    "key loses the vault.");
+        return {};
+    }
+    return key;
+}
+
+bool DeviceStorage::storeKeyFile(const QString& location, const QByteArray& keyFile, QString* error)
+{
+    QString device, blob;
+    if (!parse(location, &device, &blob)) {
+        *error = tr("Not a device location: %1").arg(location);
+        return false;
+    }
+    if (!canUseKeyFile(location)) {
+        *error = tr("Only a vault in a quantum-safe store (not a legacy one) can be unlocked by the security key.");
+        return false;
+    }
+    // The key file first, so that the vault never exists on the device
+    // without its key.  One already there is replaced only once the vault
+    // is written with the new one (yb spec 0056 S6).
+    const bool replacing = hasKeyFile(location);
+    const auto name = replacing ? pendingKeyFileName(blob) : keyFileName(blob);
+    const bool stored = offGui([&] {
+        return storeBlob(device,
+                         name,
+                         keyFile,
+                         true,
+                         tr("Saving the key file of %1 to the security key…").arg(blob),
+                         touchPrompt(device, tr("save the key file of %1").arg(blob)),
+                         error);
+    });
+    if (!stored) {
+        return false;
+    }
+    if (replacing) {
+        m_afterWrite.insert(location, {keyFile});
+    } else {
+        m_afterWrite.remove(location);
+    }
+    return true;
+}
+
+void DeviceStorage::switchToMasterPassword(const QSharedPointer<Database>& db,
+                                           const QString& location,
+                                           const QSharedPointer<const CompositeKey>& key)
+{
+    db->setKey(key);
+    // Deleted once the vault is written with the master password (yb spec
+    // 0056 S6).
+    m_afterWrite.insert(location, {});
+}
+
+bool DeviceStorage::removeVault(const QString& location, QString* error)
+{
+    QString device, blob;
+    if (!parse(location, &device, &blob)) {
+        *error = tr("Not a device location: %1").arg(location);
+        return false;
+    }
+    return offGui([&] {
+        // The vault first: it never exists without its key file (yb spec
+        // 0056 S6).
+        if (!removeBlob(device, blob, error) || !removeBlob(device, keyFileName(blob), error)
+            || !removeBlob(device, pendingKeyFileName(blob), error)) {
+            return false;
+        }
+        m_cache.remove(location);
+        m_afterWrite.remove(location);
+        return true;
+    });
+}
+
+void DeviceStorage::forgetManagementKey(const QString& device)
+{
+    offGui([&] {
+        m_backend->forgetManagementKey(device);
+        qCInfo(lcYubiKey).noquote() << QString("management key of %1 forgotten").arg(deviceName(device));
+        // offGui returns the operation's result.
+        return true;
+    });
 }
 
 void DeviceStorage::setQuitting(bool quitting)
@@ -1262,15 +1741,15 @@ qint64 DeviceStorage::msSinceLastOperation() const
     return end == 0 ? std::numeric_limits<qint64>::max() : QDateTime::currentMSecsSinceEpoch() - end;
 }
 
-void DeviceStorage::setPin(const QString& serial, const QString& pin)
+void DeviceStorage::setPin(const QString& device, const QString& pin)
 {
-    forgetPin(serial);
-    m_pins.insert(serial, pin.toUtf8());
+    forgetPin(device);
+    m_pins.insert(device, pin.toUtf8());
 }
 
-void DeviceStorage::forgetPin(const QString& serial)
+void DeviceStorage::forgetPin(const QString& device)
 {
-    auto it = m_pins.find(serial);
+    auto it = m_pins.find(device);
     if (it != m_pins.end()) {
         it->fill('\0');
         m_pins.erase(it);
@@ -1307,6 +1786,11 @@ void DeviceStorage::setUnverifiedReadPrompt(UnverifiedReadPrompt prompt)
     m_unverifiedReadPrompt = std::move(prompt);
 }
 
+void DeviceStorage::setRecoveryCopyPrompt(RecoveryCopyPrompt prompt)
+{
+    m_recoveryCopyPrompt = std::move(prompt);
+}
+
 void DeviceStorage::setNotice(Notice notice)
 {
     m_notice = std::move(notice);
@@ -1326,4 +1810,6 @@ void DeviceStorage::clearCache()
 {
     m_cache.clear();
     m_toldUnencrypted.clear();
+    m_toldObsoletePassword.clear();
+    m_afterWrite.clear();
 }

@@ -11,7 +11,7 @@
    </rect>
   </property>
   <property name="windowTitle">
-   <string>KeePassXC - Passkey Export</string>
+   <string>KeePassYB - Passkey Export</string>
   </property>
   <layout class="QVBoxLayout" name="verticalLayout">
    <item>

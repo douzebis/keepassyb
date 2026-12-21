@@ -29,6 +29,8 @@ private slots:
     void init();
     void cleanupTestCase();
     void testLocations();
+    void testFamilySelectsTheDevice();
+    void testDevicePresentation();
     void testVaultName();
     void testSaveAndOpen();
     void testOpenUsesTheCache();
@@ -39,12 +41,10 @@ private slots:
     void testMissingVault();
     void testWrongPin();
     void testListVaults();
-    void testStoredMasterPassword();
     void testEncryptedVaultIsRewrittenUnencrypted();
     void testPostQuantumAsksFido2PinAndTouch();
     void testLockedYubiKeyFallback();
     void testLegacyVaultOpensWithLockedYubiKey();
-    void testRememberPassword();
     void testOneReadToOpen();
     void testSnapshotUntilRefresh();
     void testSaveIsOneStoreCall();
@@ -56,6 +56,12 @@ private slots:
     void testOperationsRunOffTheGuiThread();
     void testProgress();
     void testUnchangedContentIsDetected();
+    void testCreateVaultUnlockedBySecurityKey();
+    void testOpenWithKeyFileTakesOneAssertion();
+    void testChangeKeyFileKeepsTheVaultOpenable();
+    void testSwitchToMasterPasswordKeepsTheVaultOpenable();
+    void testObsoletePasswordIsNeverRead();
+    void testRemoveVaultRemovesItsKeyFile();
 };
 
 #endif // KEEPASSXC_TESTDEVICESTORAGE_H

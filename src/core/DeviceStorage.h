@@ -25,6 +25,7 @@
 #include <QLoggingCategory>
 #include <QRecursiveMutex>
 #include <QSet>
+#include <QSharedPointer>
 #include <QString>
 #include <QStringList>
 
@@ -32,39 +33,47 @@
 #include <functional>
 #include <memory>
 
+class CompositeKey;
+class Database;
+
 /**
  * Databases stored on a device instead of a file.
  *
- * A device database is named by a location, `yubikey:<serial>/<vault>.kdbx`
- * (`yubikey:/<vault>.kdbx` for the only YubiKey connected), used wherever
- * KeePassXC uses a file path as an identity.  Its bytes go between the
- * device and memory: no copy on disk.  The YubiKey is reached through
- * libyubiblob (https://github.com/douzebis/yb), which keeps the vault in the
- * YubiKey's PIV application and replaces it safely (an interrupted write
- * keeps the previous vault).  yb's store is either legacy (protected by
- * PIV: the PIV PIN) or post-quantum (protected by FIDO2: the FIDO2 PIN and
- * a touch per blob).
+ * A device database is named by a location, `yb:<family>/<serial>/<vault>.kdbx`
+ * (yb spec 0056 S1), e.g. `yb:yubikey/32283437/Passwords.kdbx` or
+ * `yb:etoken/433RFL61/Passwords.kdbx`, used wherever KeePassXC uses a file
+ * path as an identity.  `<family>/<serial>` names the security key (a
+ * YubiKey or a Thales eToken Fusion) unambiguously; it is what DeviceStorage
+ * calls a device, and what libyubiblob's `yubiblob_open_serial` takes.  The
+ * old `yubikey:` form is refused with a message (isOldLocation).  A vault's
+ * bytes go between the device and memory: no copy on disk.  The security
+ * key is reached through libyubiblob (https://github.com/douzebis/yb),
+ * which keeps the vault in the device's PIV application and replaces it
+ * safely (an interrupted write keeps the previous vault).  yb's store is
+ * either legacy (protected by PIV: the PIV PIN) or post-quantum (protected
+ * by FIDO2: the FIDO2 PIN and a touch).
  *
  * Vaults are stored unencrypted by yb: a vault is already encrypted by its
- * master key, and a locked YubiKey must not lock the user out of it
- * (KeePassYB spec, yb spec 0046).  So a vault in a legacy store opens
- * without the PIN (its signature is checked); in a post-quantum store, it
- * needs the FIDO2 PIN and a touch, and when the YubiKey is locked, it can be
- * read with its checksum only, if the user agrees (yb spec 0044).
+ * KeePass key (yb spec 0046).  Its KeePass key is either a master password,
+ * or, in a post-quantum store, a key file kept on the security key next to
+ * it, `<vault>.keyx`, stored encrypted (yb spec 0056 S3): reading it takes
+ * the FIDO2 PIN and one touch, which also unwraps the store's management
+ * key, kept by libyubiblob's session until the vault is locked
+ * (forgetManagementKey), so that saves take no touch (yb spec 0056 S5).
  *
- * The YubiKey is read once per action that needs it fresh (yb spec 0050):
- * libyubiblob's snapshot session per YubiKey answers the questions (the
+ * The device is read once per action that needs it fresh (yb spec 0050):
+ * libyubiblob's snapshot session per device answers the questions (the
  * listing, the store's kind, reads without the PIN) until `refresh`, which
- * the "Open from YubiKey" and unlock dialogs call when they open.  A write
- * reads the store again anyway (under the card lock, yb spec 0048), and a
- * vault's save fails with `Changed`, writing nothing, if the vault changed
- * on the YubiKey since (yb spec 0049).  Bytes read with the PIN are kept,
- * and reused while the device's listing shows the same vault.
+ * the "Open from a security key" and unlock dialogs call when they open.  A
+ * write reads the store again anyway (under the card lock, yb spec 0048),
+ * and a vault's save fails with `Changed`, writing nothing, if the vault
+ * changed on the device since (yb spec 0049).  Bytes read with the PIN are
+ * kept, and reused while the device's listing shows the same vault.
  */
-/// KeePassYB's YubiKey log (yb spec 0047 S1), off by default:
+/// KeePassYB's security key log (yb spec 0047 S1), off by default:
 /// QT_LOGGING_RULES="keepassyb.yubikey=true" (info level, as KeePassXC
 /// builds without debug output).  Never logs a PIN, a
-/// password or content.
+/// password, a key or content.
 Q_DECLARE_LOGGING_CATEGORY(lcYubiKey)
 
 class DeviceStorage
@@ -93,15 +102,15 @@ public:
         NoTouch = 15,
         /// 3 FIDO2 PIN attempts or fewer left: not tried.
         FewPinAttempts = 16,
-        /// 3 wrong FIDO2 PINs in a row: unplug and replug the YubiKey.
+        /// 3 wrong FIDO2 PINs in a row: unplug and replug the security key.
         Replug = 17,
         /// The store's FIDO2 credential is gone (FIDO2 reset).
         NoCredential = 18,
         NoFido2Access = 19,
         /// A read without PIN of an encrypted blob (yb spec 0044).
         Encrypted = 20,
-        /// A write with `ifUnchanged`: the blob changed on the YubiKey
-        /// since the snapshot; nothing was written (yb spec 0049).
+        /// A write with `ifUnchanged`: the blob changed on the device since
+        /// the snapshot; nothing was written (yb spec 0049).
         Changed = 21,
         /// KeePassXC built without libyubiblob.
         NotAvailable = -1,
@@ -110,10 +119,38 @@ public:
     /// yb's kind of store, which says which PIN protects it.
     enum class StoreKind
     {
-        /// Protected by the YubiKey's PIV application: the PIV PIN.
+        /// Protected by the device's PIV application: the PIV PIN.
         Legacy,
         /// Protected by its FIDO2 application: the FIDO2 PIN and a touch.
         PostQuantum,
+    };
+
+    /// The kind of security key (libyubiblob's `Device.family`).
+    enum class Family
+    {
+        YubiKey,
+        ETokenFusion,
+    };
+
+    /// A connected security key, as libyubiblob lists it (yb spec 0056 S2).
+    struct Device
+    {
+        Family family = Family::YubiKey;
+        /// The serial as yb shows it: a YubiKey's number, an eToken's
+        /// printed serial.
+        QString serial;
+        /// The device's label (an eToken's product name), or empty.
+        QString label;
+        QString firmware;
+        /// Set up for yb (`yb format`).
+        bool hasStore = false;
+
+        /// `<family>/<serial>`: the device part of a location.
+        QString id() const;
+        /// "YubiKey 32283437", "eToken Fusion 433RFL61".
+        QString name() const;
+        /// The name, and the label when there is one: for pickers.
+        QString title() const;
     };
 
     /// A blob on the device, as listed without the PIN.
@@ -127,22 +164,27 @@ public:
         bool encrypted = false;
     };
 
-    /// The device side: libyubiblob, or a stand-in in tests.  `serial` is
-    /// empty for the only YubiKey connected.  On failure, `error` says why
-    /// (for people) and `pinTries`, after a wrong PIN, the tries left.
+    /// The device side: libyubiblob, or a stand-in in tests.  `device` is a
+    /// device's id, `<family>/<serial>` (Device::id).  On failure, `error`
+    /// says why (for people) and `pinTries`, after a wrong PIN, the tries
+    /// left.
     ///
-    /// A snapshot per YubiKey (yb spec 0049): `list`, `storeKind` and
+    /// A snapshot per device (yb spec 0049): `list`, `storeKind` and
     /// `fetchUnencrypted` answer from the store as last read; `refresh`
     /// reads it again; `store` and `remove` read it under the card lock,
-    /// and leave the snapshot up to date.
+    /// and leave the snapshot up to date.  The session keeps the store's
+    /// management key once a FIDO2 assertion unwrapped it (yb spec 0056
+    /// S5), until `forgetManagementKey`.
     class Backend
     {
     public:
         virtual ~Backend() = default;
-        virtual Status refresh(const QString& serial, QString* error) = 0;
-        virtual Status list(const QString& serial, QList<BlobInfo>* blobs, QString* error) = 0;
-        virtual Status storeKind(const QString& serial, StoreKind* kind, QString* error) = 0;
-        virtual Status fetch(const QString& serial,
+        /// The security keys connected, set up for yb or not.  No PIN.
+        virtual Status listDevices(QList<Device>* devices, QString* error) = 0;
+        virtual Status refresh(const QString& device, QString* error) = 0;
+        virtual Status list(const QString& device, QList<BlobInfo>* blobs, QString* error) = 0;
+        virtual Status storeKind(const QString& device, StoreKind* kind, QString* error) = 0;
+        virtual Status fetch(const QString& device,
                              const QString& name,
                              const QByteArray& pin,
                              QByteArray* data,
@@ -151,10 +193,10 @@ public:
         /// An unencrypted blob without any PIN or touch: legacy stores
         /// check its signature, post-quantum stores its checksum only.
         virtual Status
-        fetchUnencrypted(const QString& serial, const QString& name, QByteArray* data, QString* error) = 0;
+        fetchUnencrypted(const QString& device, const QString& name, QByteArray* data, QString* error) = 0;
         /// `ifUnchanged`: fail with `Changed`, writing nothing, if the blob
-        /// changed on the YubiKey since the snapshot.
-        virtual Status store(const QString& serial,
+        /// changed on the device since the snapshot.
+        virtual Status store(const QString& device,
                              const QString& name,
                              const QByteArray& data,
                              bool encrypt,
@@ -163,45 +205,69 @@ public:
                              QString* error,
                              int* pinTries) = 0;
         virtual Status
-        remove(const QString& serial, const QString& name, const QByteArray& pin, QString* error, int* pinTries) = 0;
+        remove(const QString& device, const QString& name, const QByteArray& pin, QString* error, int* pinTries) = 0;
+        /// Drop the session's cached management key (yb spec 0056 S5).
+        virtual void forgetManagementKey(const QString& device) = 0;
 
-        /// Called (on the calling thread) when the YubiKey waits for a touch.
+        /// Called (on the calling thread) when the device waits for a touch.
         std::function<void()> touchNotice;
         /// Called when it no longer waits: touched, refused or timed out.
         std::function<void()> touchedNotice;
     };
 
-    /// Asks the user for the PIN of the YubiKey `serial` (empty: the only
-    /// one connected): the PIV PIN for a legacy store, the FIDO2 PIN for a
-    /// post-quantum one.  A null string cancels.
-    using PinPrompt = std::function<QString(const QString& serial, StoreKind kind)>;
-    /// Asks whether to read the vault `blob` of a locked YubiKey (`reason`)
-    /// without the YubiKey's own check, its checksum only (yb spec 0044).
-    /// `kdbx3`: the vault is KDBX 3.1, whose own integrity check is weaker
-    /// than KDBX 4's.  true: read it.
+    /// Asks the user for the PIN of the security key named `device` (its
+    /// Device::name, e.g. "YubiKey 32283437"): the PIV PIN for a legacy
+    /// store, the FIDO2 PIN for a post-quantum one.  A null string cancels.
+    using PinPrompt = std::function<QString(const QString& device, StoreKind kind)>;
+    /// Asks whether to read the vault `blob` of a locked security key
+    /// (`reason`) without the device's own check, its checksum only (yb spec
+    /// 0044).  `kdbx3`: the vault is KDBX 3.1, whose own integrity check is
+    /// weaker than KDBX 4's.  true: read it.
     using UnverifiedReadPrompt = std::function<bool(const QString& blob, const QString& reason, bool kdbx3)>;
+    /// The recovery copy of a new key file (yb spec 0056 S3 step 2), before
+    /// anything is written: `keyFile` is the `.keyx` file's content, `hex`
+    /// the key as 64 hexadecimal digits.  true: a copy was saved (or written
+    /// down), or the user confirmed that the vault is lost without the
+    /// security key; false: nothing is written.
+    using RecoveryCopyPrompt = std::function<bool(const QString& vault, const QByteArray& keyFile, const QString& hex)>;
     /// Something to tell the user, e.g. a vault now stored unencrypted.
     using Notice = std::function<void(const QString& message)>;
-    /// The YubiKey waits for a touch.
+    /// The device waits for a touch.
     using TouchNotice = std::function<void()>;
-    /// A slow YubiKey operation, for a progress dialog (yb spec 0047 S4):
-    /// what it does ("Saving … to the YubiKey…", then "Touch your
+    /// A slow device operation, for a progress dialog (yb spec 0047 S4):
+    /// what it does ("Saving … to the security key…", then "Touch your
     /// YubiKey…"), or an empty text when it ends.  Called on the
     /// operation's thread.
-    /// `now`: show it at once (the YubiKey waits for a touch), rather than
+    /// `now`: show it at once (the device waits for a touch), rather than
     /// after a short delay.
     using Progress = std::function<void(const QString& text, bool now)>;
 
     static DeviceStorage* instance();
 
     static bool isDeviceLocation(const QString& location);
-    static QString location(const QString& serial, const QString& blob);
-    /// Splits a location into the YubiKey's serial and the blob name.
-    static bool parse(const QString& location, QString* serial, QString* blob);
+    /// An old `yubikey:` location (before yb spec 0056): refused, with
+    /// oldLocationMessage.
+    static bool isOldLocation(const QString& location);
+    static QString oldLocationMessage();
+    static QString location(const QString& device, const QString& blob);
+    /// Splits a location into the device (`<family>/<serial>`) and the blob
+    /// name.
+    static bool parse(const QString& location, QString* device, QString* blob);
+    /// The device's name from its id: "YubiKey 32283437", "eToken Fusion
+    /// 433RFL61"; the id itself if it names no known family.
+    static QString deviceName(const QString& device);
+    /// A vault, for people: "Passwords.kdbx on eToken Fusion 433RFL61" (a
+    /// tab's tooltip, the unlock dialog).
+    static QString describeLocation(const QString& location);
     /// The vault name for a name the user typed: trimmed, with `.kdbx`
     /// appended if missing; empty if it cannot name a blob (empty, a `/`
     /// or a null character, more than 255 bytes in UTF-8).
     static QString vaultName(const QString& input);
+    /// The blob holding the key file of the vault `blob` (`<vault>.keyx`).
+    static QString keyFileName(const QString& blob);
+
+    /// The security keys connected and set up for yb; no PIN needed.
+    QList<Device> listDevices(QString* error = nullptr);
 
     /// The vault's bytes: from the cache if the device still holds them,
     /// otherwise fetched (with the PIN).  With `mayAskPin` false (KeePassXC
@@ -209,75 +275,117 @@ public:
     /// nothing is fetched unless the PIN is already known.
     bool read(const QString& location, QByteArray* data, QString* error, bool mayAskPin = true);
     /// Store `data` on the device (with the PIN); updates the cache.  With
-    /// `ifUnchanged`, a vault changed on the YubiKey since it was read
-    /// fails with `Changed` in `status`, writing nothing (yb spec 0050 S3).
+    /// `ifUnchanged`, a vault changed on the device since it was read fails
+    /// with `Changed` in `status`, writing nothing (yb spec 0050 S3).
     bool write(const QString& location,
                const QByteArray& data,
                QString* error,
                Status* status = nullptr,
                bool ifUnchanged = false);
-    /// Read the YubiKey's store again (yb spec 0050 S1): when a dialog
-    /// opens that should show it as it is now.
-    bool refresh(const QString& serial, QString* error = nullptr);
+    /// Read the device's store again (yb spec 0050 S1): when a dialog opens
+    /// that should show it as it is now.
+    bool refresh(const QString& device, QString* error = nullptr);
 
-    /// The vaults (`*.kdbx` blobs) on a YubiKey; no PIN needed.  On
-    /// failure, `error` is set, and `status` says why.
-    QStringList listVaults(const QString& serial, QString* error, Status* status = nullptr);
-    /// The vault's stored master password (`<vault>.passwd`), if one is
-    /// there and usable: encrypted, in a post-quantum store (not on Windows
-    /// yet).  Otherwise `password` is left empty, and nothing fails.
-    bool readPassword(const QString& location, QString* password, QString* error);
-    /// Whether the YubiKey holds a usable master password for the vault; no
-    /// PIN needed.
-    bool hasStoredPassword(const QString& location);
-    /// Why the YubiKey's `<vault>.passwd` is not used (stored unencrypted,
-    /// or in a legacy store); empty if there is none, or it is used.
-    QString ignoredPasswordReason(const QString& location);
+    /// The vaults (`*.kdbx` blobs) on a device; no PIN needed.  On failure,
+    /// `error` is set, and `status` says why.  Key files are not listed.
+    QStringList listVaults(const QString& device, QString* error, Status* status = nullptr);
 
-    /// What the unlock dialog needs about a vault's stored master password,
-    /// from one YubiKey query (yb spec 0047 S2).
-    struct PasswordStatus
+    /// What the unlock dialog needs about a vault, from the snapshot (yb
+    /// spec 0047 S2).
+    struct VaultStatus
     {
-        /// A usable `<vault>.passwd` is stored.
-        bool used = false;
-        /// Why a stored one is not used; empty if none, or used.
-        QString ignoredReason;
-        /// One may be stored (post-quantum store, not on Windows yet).
-        bool canRemember = false;
+        /// Unlocked by the security key: `<vault>.keyx` is stored next to it
+        /// (yb spec 0056 S4).
+        bool keyFile = false;
+        /// It may be (post-quantum store, not on Windows yet).
+        bool canUseKeyFile = false;
+        /// A `<vault>.passwd` of an earlier KeePassYB is there, not told
+        /// yet: KeePassYB says once that it is no longer used (yb spec 0056
+        /// S6).
+        bool obsoletePassword = false;
     };
-    PasswordStatus passwordStatus(const QString& location);
-    /// Delete the vault's `<vault>.passwd` (with the PIN).
-    bool removePassword(const QString& location, QString* error);
-    /// Whether the vault's master password may be kept on its YubiKey:
-    /// post-quantum stores only (not on Windows yet).
-    bool canRememberPassword(const QString& location);
-    /// Keep the vault's master password on its YubiKey, encrypted
-    /// (`<vault>.passwd`), if `canRememberPassword`.
-    bool storePassword(const QString& location, const QString& password, QString* error);
+    VaultStatus vaultStatus(const QString& location);
+    /// Whether `<vault>.keyx` is stored next to the vault.
+    bool hasKeyFile(const QString& location);
+    /// Whether the vault may be unlocked by the security key: a
+    /// post-quantum store, not on Windows yet (yb spec 0056 Non-goals).
+    bool canUseKeyFile(const QString& location);
+    /// The connected security keys whose store can keep a vault's key file
+    /// (offered by the new-database wizard, yb spec 0056 S3).
+    QList<Device> keyFileDevices();
+    /// Delete the `<vault>.passwd` of an earlier KeePassYB (with the PIN).
+    bool removeObsoletePassword(const QString& location, QString* error);
+
+    /// Open the vault with the key file kept on its security key (yb spec
+    /// 0056 S4): one FIDO2 assertion reads `<vault>.keyx` (and unwraps the
+    /// management key, kept for the session), then the vault, unencrypted,
+    /// opens with it.  After an interrupted change of key file, the pending
+    /// new one is tried too.  `rejected`: the key file was read but does not
+    /// open the vault (switched back to a master password, interrupted):
+    /// unlock it with its master password.
+    /// Returns the database, opened; null on failure.
+    QSharedPointer<Database> openWithKeyFile(const QString& location, QString* error, bool* rejected);
+    /// The key file kept for the vault (FIDO2 PIN and a touch).
+    bool readKeyFile(const QString& location, QByteArray* keyFile, QString* error);
+    /// Save a recovery copy of the vault's key file again, at any time (yb
+    /// spec 0056 S6): reads it (FIDO2 PIN and a touch), then the recovery
+    /// copy prompt.  false: not read, or no copy made (`error` empty).
+    bool saveRecoveryCopy(const QString& location, QString* error);
+    /// Make the vault unlocked by the security key (yb spec 0056 S3, S6):
+    /// generate a key file (KeePassXC's `.keyx`, format 2.0), ask for its
+    /// recovery copy, store it, encrypted, as `<vault>.keyx` (or, if one is
+    /// there already, as a pending new key file, which replaces it only
+    /// after the vault is written with it), and make it `db`'s only key.
+    /// The caller then saves `db` to `location`.  Nothing is written if the
+    /// recovery copy was neither saved nor declined explicitly.
+    bool protectWithKeyFile(const QSharedPointer<Database>& db, const QString& location, QString* error);
+    /// Generate a key file for the vault `vault` (KeePassXC's `.keyx`,
+    /// format 2.0) and ask for its recovery copy: the first half of
+    /// protectWithKeyFile, for the new-database wizard (yb spec 0056 S3).
+    /// Returns the key it gives (null when the recovery copy was neither
+    /// saved nor declined explicitly), and its bytes in `keyFile`.
+    QSharedPointer<CompositeKey> makeKeyFile(const QString& vault, QByteArray* keyFile, QString* error);
+    /// Store `keyFile`, encrypted, as the key file of the vault at
+    /// `location`, before the vault (the second half of
+    /// protectWithKeyFile).
+    bool storeKeyFile(const QString& location, const QByteArray& keyFile, QString* error);
+    /// Make the vault unlocked by `key` (a master password) instead (yb spec
+    /// 0056 S6): `db` takes the key; once it is saved to `location` with it,
+    /// `<vault>.keyx` is deleted.
+    void switchToMasterPassword(const QSharedPointer<Database>& db,
+                                const QString& location,
+                                const QSharedPointer<const CompositeKey>& key);
+    /// Delete the vault and its key file from the device (with the PIN):
+    /// the vault first, so that it never exists without its key file.
+    bool removeVault(const QString& location, QString* error);
+    /// Drop the management key the device's session keeps (yb spec 0056
+    /// S5): the vault is locked or closed.  The next write needs a touch.
+    void forgetManagementKey(const QString& device);
 
     /// Tell the user something (the notice set with setNotice).
     void notify(const QString& message);
-    /// Whether a YubiKey operation is running, and the milliseconds since
+    /// Whether a device operation is running, and the milliseconds since
     /// the last one ended (yb spec 0051 S1: no save starts during one, nor
     /// right after).
     bool busy() const;
     qint64 msSinceLastOperation() const;
 
-    void setPin(const QString& serial, const QString& pin);
-    /// Forget the PIN of a YubiKey, overwriting it in memory.
-    void forgetPin(const QString& serial);
+    void setPin(const QString& device, const QString& pin);
+    /// Forget the PIN of a device, overwriting it in memory.
+    void forgetPin(const QString& device);
 
     /// Replace the device side (tests); nullptr restores libyubiblob.
     void setBackend(std::unique_ptr<Backend> backend);
     void setPinPrompt(PinPrompt prompt);
     void setUnverifiedReadPrompt(UnverifiedReadPrompt prompt);
+    void setRecoveryCopyPrompt(RecoveryCopyPrompt prompt);
     void setNotice(Notice notice);
     void setTouchNotice(TouchNotice notice);
     void setProgress(Progress progress);
     /// KeePassYB is quitting: reads and status questions no longer reach
-    /// the YubiKey (writes still do, for a save asked at exit).
+    /// the device (writes still do, for a save asked at exit).
     void setQuitting(bool quitting);
-    /// Drop cached bytes (tests).
+    /// Drop cached bytes, and what was told (tests).
     void clearCache();
 
 private:
@@ -291,29 +399,44 @@ private:
         QByteArray fingerprint;
     };
 
-    bool pinFor(const QString& serial, StoreKind kind, QByteArray* pin, QString* error);
-    bool kindOf(const QString& serial, StoreKind* kind, QString* error);
-    bool listing(const QString& serial, QList<BlobInfo>* blobs, Status* status, QString* error);
-    bool refreshImpl(const QString& serial, QString* error);
+    /// What to do once the vault is written with its new key (yb spec 0056
+    /// S6): store the new key file as `<vault>.keyx` (and delete the pending
+    /// one), or delete `<vault>.keyx`.
+    struct AfterWrite
+    {
+        /// Empty: delete the key file.
+        QByteArray keyFile;
+    };
+
+    bool pinFor(const QString& device, StoreKind kind, QByteArray* pin, QString* error);
+    bool kindOf(const QString& device, StoreKind* kind, QString* error);
+    bool listing(const QString& device, QList<BlobInfo>* blobs, Status* status, QString* error);
+    bool refreshImpl(const QString& device, QString* error);
     /// Run `f` off the GUI thread (the GUI keeps processing events), one
     /// operation at a time (yb spec 0047 S2).
     template <typename F> auto offGui(F f) -> decltype(f());
 
     bool readImpl(const QString& location, QByteArray* data, QString* error, bool mayAskPin);
     bool writeImpl(const QString& location, const QByteArray& data, QString* error, Status* status, bool ifUnchanged);
-    QStringList listVaultsImpl(const QString& serial, QString* error, Status* status);
-    bool readPasswordImpl(const QString& location, QString* password, QString* error);
-    bool hasStoredPasswordImpl(const QString& location);
-    QString ignoredPasswordReasonImpl(const QString& location);
-    bool removePasswordImpl(const QString& location, QString* error);
-    bool canRememberPasswordImpl(const QString& location);
-    bool storePasswordImpl(const QString& location, const QString& password, QString* error);
-    bool find(const QString& serial, const QString& blob, BlobInfo* info, Status* status, QString* error);
+    QStringList listVaultsImpl(const QString& device, QString* error, Status* status);
+    bool hasKeyFileImpl(const QString& location);
+    bool canUseKeyFileImpl(const QString& location);
+    bool readKeyFileImpl(const QString& location, const QString& name, QByteArray* keyFile, QString* error);
+    bool storeBlob(const QString& device,
+                   const QString& name,
+                   const QByteArray& data,
+                   bool encrypt,
+                   const QString& shown,
+                   const QString& touch,
+                   QString* error);
+    bool removeBlob(const QString& device, const QString& name, QString* error);
+    /// The key file's change that waits for the vault's write, if any.
+    void afterVaultWrite(const QString& location);
+    bool find(const QString& device, const QString& blob, BlobInfo* info, Status* status, QString* error);
     bool
-    fetch(const QString& serial, const QString& blob, StoreKind kind, QByteArray* data, QString* error, Status* status);
+    fetch(const QString& device, const QString& blob, StoreKind kind, QByteArray* data, QString* error, Status* status);
     bool
-    readUnverified(const QString& serial, const QString& blob, const QString& reason, QByteArray* data, QString* error);
-    bool passwordUsable(const QString& serial, const BlobInfo& passwd, QString* reason);
+    readUnverified(const QString& device, const QString& blob, const QString& reason, QByteArray* data, QString* error);
     QString describe(Status status, const QString& detail, const QString& blob, int pinTries, StoreKind kind) const;
     /// Run `f` on the GUI thread (prompts), blocking the calling thread.
     void onGuiThread(const std::function<void()>& f) const;
@@ -330,11 +453,16 @@ private:
     std::unique_ptr<Backend> m_backend;
     PinPrompt m_pinPrompt;
     UnverifiedReadPrompt m_unverifiedReadPrompt;
+    RecoveryCopyPrompt m_recoveryCopyPrompt;
     Notice m_notice;
     TouchNotice m_touchNotice;
     Progress m_progress;
     /// Locations already told they are now stored unencrypted.
     QSet<QString> m_toldUnencrypted;
+    /// Locations already told their `<vault>.passwd` is no longer used.
+    QSet<QString> m_toldObsoletePassword;
+    /// Key file changes waiting for the vault's write, by location.
+    QHash<QString, AfterWrite> m_afterWrite;
 
     bool m_quitting = false;
     /// One operation at a time; recursive, as operations call each other.

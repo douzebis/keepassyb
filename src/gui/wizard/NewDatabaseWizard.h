@@ -23,6 +23,7 @@
 
 class Database;
 class NewDatabaseWizardPage;
+class NewDatabaseWizardPageDatabaseKey;
 
 /**
  * Setup wizard for creating a new database.
@@ -37,6 +38,8 @@ public:
 
     QSharedPointer<Database> takeDatabase();
     bool validateCurrentPage() override;
+    QString securityKey() const;
+    QByteArray takeKeyFile();
 
 protected:
     void initializePage(int id) override;
@@ -44,6 +47,7 @@ protected:
 private:
     QSharedPointer<Database> m_db;
     QList<QPointer<NewDatabaseWizardPage>> m_pages;
+    QPointer<NewDatabaseWizardPageDatabaseKey> m_keyPage;
 };
 
 #endif // KEEPASSXC_NEWDATABASEWIZARD_H

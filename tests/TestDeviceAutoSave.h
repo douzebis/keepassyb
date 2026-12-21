@@ -46,6 +46,7 @@ private slots:
     void testSaveRequestsMakeOneWrite();
     void testLockSavesWithoutAsking();
     void testLockAsksWhenAutoSaveOnExitIsOff();
+    void testLockForgetsTheManagementKey();
     void testChangedOnTheYubiKeyAsks();
     void testViewStateGoesAlongWithAChange();
     void testAutoSaveSkipsPresentation();
@@ -54,6 +55,9 @@ private slots:
     void testLockLeavesPresentationWhenSettingIsOff();
     void testPresentationRevertedIsNotWritten();
     void testPresentationSaveFailureDoesNotStopLock();
+    void testWizardOffersKeyFileDevicesOnly();
+    void testWizardChoiceSavesToTheSecurityKey();
+    void testWizardChoiceNeedsItsSecurityKey();
 
 private:
     void change(const QString& title, bool waitForReport = true);

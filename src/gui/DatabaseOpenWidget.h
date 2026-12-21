@@ -86,12 +86,16 @@ private slots:
     void hardwareKeyResponse(bool found);
 
 private:
-    void offerToDeleteIgnoredPassword(const QString& reason);
+    void offerToDeleteObsoletePassword();
+    void setKeyFileOnDevice(bool on);
+    void updatePasswordLabel();
+    bool unlocksBySecurityKey();
 
     QPointer<DeviceListener> m_deviceListener;
-    /// Vaults on a post-quantum YubiKey store: keep the master password
-    /// there, encrypted (KeePassYB).
-    QCheckBox* m_rememberPassword = nullptr;
+    /// A vault unlocked by the security key: its key file is kept there, and
+    /// the password field takes the FIDO2 PIN (yb spec 0056 S4).
+    bool m_keyFileOnDevice = false;
+    QString m_passwordLabelText;
     bool m_pollingHardwareKey = false;
     bool m_manualHardwareKeyRefresh = false;
     bool m_blockQuickUnlock = false;

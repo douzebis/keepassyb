@@ -27,6 +27,7 @@
 #include "gui/Application.h"
 #include "gui/DatabaseWidget.h"
 #include "gui/MessageBox.h"
+#include "keys/CompositeKey.h"
 #include "keeshare/KeeShare.h"
 #include "mock/FakeDeviceBackend.h"
 #include "util/TemporaryFile.h"
@@ -62,15 +63,14 @@ void TestDeviceAutoSave::init()
     config()->set(Config::AutoSaveOnExit, true);
     config()->set(Config::UseAtomicSaves, false);
 
-    delete fake;
-    fake = new FakeDevice;
+    resetDevices();
     auto* storage = DeviceStorage::instance();
     storage->setBackend(std::make_unique<FakeBackend>());
     storage->setPinPrompt([](const QString&, DeviceStorage::StoreKind) { return Pin; });
     storage->setNotice({});
     storage->clearCache();
     storage->setQuitting(false);
-    storage->forgetPin("");
+    storage->forgetPin(DeviceId);
 
     saveNewDatabase("automatic");
     m_db = QSharedPointer<Database>::create();
@@ -90,8 +90,7 @@ void TestDeviceAutoSave::cleanupTestCase()
 {
     DeviceStorage::instance()->setBackend(nullptr);
     DeviceStorage::instance()->setPinPrompt({});
-    delete fake;
-    fake = nullptr;
+    deleteDevices();
 }
 
 /// A data change: a new entry.  `waitForReport`: until the database has
@@ -165,7 +164,7 @@ void TestDeviceAutoSave::testYubiKeyOperationPostponesSave()
     change("during operations", false);
     QString error;
     for (int i = 0; i < 6; ++i) {
-        DeviceStorage::instance()->listVaults({}, &error);
+        DeviceStorage::instance()->listVaults(DeviceId, &error);
         QTest::qWait(100);
         QCOMPARE(fake->stores, stores);
     }
@@ -210,6 +209,27 @@ void TestDeviceAutoSave::testLockAsksWhenAutoSaveOnExitIsOff()
     MessageBox::setNextAnswer(MessageBox::Save);
     QVERIFY(m_widget->lock());
     QCOMPARE(fake->stores, stores + 1);
+}
+
+/// A post-quantum store: the first save unwraps the management key (one
+/// touch), the next ones use the session's cached key (no touch); locking
+/// drops it (yb spec 0056 S5).
+void TestDeviceAutoSave::testLockForgetsTheManagementKey()
+{
+    fake->kind = DeviceStorage::StoreKind::PostQuantum;
+    DeviceStorage::instance()->clearCache(); // a reformat, for the caches
+    const auto stores = fake->stores;
+    change("first");
+    QTRY_COMPARE_WITH_TIMEOUT(fake->stores, stores + 1, 2000);
+    QCOMPARE(fake->assertions, 1);
+    change("second");
+    QTRY_COMPARE_WITH_TIMEOUT(fake->stores, stores + 2, 2000);
+    QCOMPARE(fake->assertions, 1);
+    QVERIFY(fake->cachedKey);
+
+    QVERIFY(m_widget->lock());
+    QCOMPARE(fake->forgets, 1);
+    QVERIFY(!fake->cachedKey);
 }
 
 /// The vault changed on the YubiKey since it was opened: the automatic
@@ -362,4 +382,91 @@ void TestDeviceAutoSave::testPresentationSaveFailureDoesNotStopLock()
     MessageBox::setNextAnswer(MessageBox::Cancel);
     QVERIFY(m_widget->lock());
     QCOMPARE(fake->storeAttempts, attempts + 1);
+}
+
+/// The wizard asks how the vault will be unlocked only with a security key
+/// whose store can keep a key file: post-quantum (yb spec 0056 S3).
+void TestDeviceAutoSave::testWizardOffersKeyFileDevicesOnly()
+{
+    fake->kind = DeviceStorage::StoreKind::Legacy;
+    DeviceStorage::instance()->clearCache();
+    QVERIFY(DeviceStorage::instance()->keyFileDevices().isEmpty());
+
+    fake->kind = DeviceStorage::StoreKind::PostQuantum;
+    DeviceStorage::instance()->clearCache();
+    const auto devices = DeviceStorage::instance()->keyFileDevices();
+    QCOMPARE(devices.size(), 1);
+    QCOMPARE(devices.first().id(), DeviceId);
+}
+
+/// The security key chosen in the wizard, which made the key file (its
+/// recovery copy asked then): the first save stores that key file,
+/// encrypted, then the vault, unencrypted, with one touch, and no location
+/// or unlock question, no "master password replaced" notice (yb spec 0056
+/// S3).  The vault opens with the key file read back.
+void TestDeviceAutoSave::testWizardChoiceSavesToTheSecurityKey()
+{
+    fake->kind = DeviceStorage::StoreKind::PostQuantum;
+    auto* storage = DeviceStorage::instance();
+    storage->clearCache();
+    int recoveryPrompts = 0;
+    storage->setRecoveryCopyPrompt([&](const QString&, const QByteArray&, const QString&) {
+        ++recoveryPrompts;
+        return true;
+    });
+    auto db = QSharedPointer<Database>::create();
+    db->metadata()->setName("Wizard vault");
+    QByteArray keyFile;
+    QString error;
+    const auto key = storage->makeKeyFile("Wizard vault.kdbx", &keyFile, &error);
+    QVERIFY2(key, qPrintable(error));
+    QCOMPARE(recoveryPrompts, 1);
+    QVERIFY(db->setKey(key));
+    auto* widget = new DatabaseWidget(db);
+    widget->setPendingSecurityKey(DeviceId, keyFile);
+    const auto assertions = fake->assertions;
+
+    QVERIFY(widget->saveAs());
+    QCOMPARE(recoveryPrompts, 1);
+    QCOMPARE(fake->blobs.value("Wizard vault.keyx"), keyFile);
+    QVERIFY(fake->encrypted.contains("Wizard vault.keyx"));
+    QVERIFY(fake->blobs.contains("Wizard vault.kdbx"));
+    QVERIFY(!fake->encrypted.contains("Wizard vault.kdbx"));
+    QCOMPARE(fake->assertions - assertions, 1);
+    const auto location = DeviceStorage::location(DeviceId, "Wizard vault.kdbx");
+    QCOMPARE(db->filePath(), location);
+    delete widget;
+    storage->setRecoveryCopyPrompt({});
+
+    QByteArray readBack;
+    QVERIFY2(storage->readKeyFile(location, &readBack, &error), qPrintable(error));
+    QCOMPARE(readBack, keyFile);
+    auto reopened = QSharedPointer<Database>::create();
+    QVERIFY2(reopened->open(location, key, &error), qPrintable(error));
+    QCOMPARE(reopened->metadata()->name(), QString("Wizard vault"));
+}
+
+/// The security key chosen in the wizard is gone: nothing is saved, and
+/// not to a file instead.
+void TestDeviceAutoSave::testWizardChoiceNeedsItsSecurityKey()
+{
+    fake->kind = DeviceStorage::StoreKind::PostQuantum;
+    auto* storage = DeviceStorage::instance();
+    storage->clearCache();
+    storage->setRecoveryCopyPrompt([](const QString&, const QByteArray&, const QString&) { return true; });
+    auto db = QSharedPointer<Database>::create();
+    QByteArray keyFile;
+    QString error;
+    const auto key = storage->makeKeyFile("Gone.kdbx", &keyFile, &error);
+    QVERIFY2(key, qPrintable(error));
+    QVERIFY(db->setKey(key));
+    auto* widget = new DatabaseWidget(db);
+    widget->setPendingSecurityKey(QStringLiteral("etoken/433RFL61"), keyFile);
+    const auto stores = fake->stores;
+
+    QVERIFY(!widget->saveAs());
+    QCOMPARE(fake->stores, stores);
+    QVERIFY(db->filePath().isEmpty());
+    delete widget;
+    storage->setRecoveryCopyPrompt({});
 }

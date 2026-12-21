@@ -68,7 +68,7 @@ endif()
 option(KPXC_FEATURE_NETWORK "Include code that reaches out to external networks (e.g. downloading icons)" ON)
 option(KPXC_FEATURE_UPDATES "Include automatic update checks; disable for managed distributions" OFF)
 option(KPXC_FEATURE_DOCS "Build offline documentation; requires asciidoctor tool" ON)
-option(KPXC_FEATURE_YUBIBLOB "Databases stored on a YubiKey; requires libyubiblob (yb)" ON)
+option(KPXC_FEATURE_YUBIBLOB "Databases stored on a security key; requires libyubiblob (yb)" ON)
 
 # Reconcile update feature with overall network feature
 if(NOT KPXC_FEATURE_NETWORK AND KPXC_FEATURE_UPDATES)
@@ -90,7 +90,7 @@ endif()
 add_feature_info("Networking" KPXC_FEATURE_NETWORK "Code that can reach out to external networks is included (e.g. downloading icons)")
 add_feature_info("Update Checks" KPXC_FEATURE_UPDATES "Periodic update checks can be performed")
 add_feature_info("Documentation" KPXC_FEATURE_DOCS "Offline documentation")
-add_feature_info("YubiKey storage" KPXC_FEATURE_YUBIBLOB "Databases stored on a YubiKey, through libyubiblob")
+add_feature_info("Security key storage" KPXC_FEATURE_YUBIBLOB "Databases stored on a security key, through libyubiblob")
 
 # VCPKG features (must come before project())
 if(WITH_BUILD_QT)
@@ -560,16 +560,18 @@ include_directories(SYSTEM ${ZLIB_INCLUDE_DIR})
 find_package(Minizip REQUIRED)
 include_directories(SYSTEM ${MINIZIP_INCLUDE_DIR})
 
-# Find libyubiblob (yb) for databases stored on a YubiKey
+# Find libyubiblob (yb) for databases stored on a security key
 if(KPXC_FEATURE_YUBIBLOB)
     find_package(PkgConfig REQUIRED)
-    # 0.5: the end of a touch (yb spec 0051 S5); 0.4: snapshot sessions and
-    # IF_UNCHANGED (yb specs 0049, 0050).  The
+    # 0.7: device families and labels, `<family>/<serial>` sessions, the
+    # cached management key (yb spec 0056); 0.5: the end of a touch (yb
+    # spec 0051 S5); 0.4: snapshot sessions and IF_UNCHANGED (yb specs 0049,
+    # 0050).  The
     # library's path is cached apart from the rest, and not looked for
     # again: drop it, so that a new libyubiblob (a new Nix store path) is
     # the one linked, as its header is the one compiled with.
     unset(pkgcfg_lib_YUBIBLOB_yubiblob CACHE)
-    pkg_check_modules(YUBIBLOB REQUIRED IMPORTED_TARGET yubiblob>=0.6)
+    pkg_check_modules(YUBIBLOB REQUIRED IMPORTED_TARGET yubiblob>=0.7)
     message(STATUS "Using libyubiblob ${YUBIBLOB_VERSION}")
 endif()
 

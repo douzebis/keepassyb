@@ -11,7 +11,7 @@
    </rect>
   </property>
   <property name="accessibleName">
-   <string>Unlock KeePassXC Database</string>
+   <string>Unlock KeePassYB Database</string>
   </property>
   <layout class="QVBoxLayout" name="verticalLayout" stretch="0,0">
    <item>
@@ -88,7 +88,7 @@
              </font>
             </property>
             <property name="text">
-             <string>Unlock KeePassXC Database</string>
+             <string>Unlock KeePassYB Database</string>
             </property>
            </widget>
           </item>

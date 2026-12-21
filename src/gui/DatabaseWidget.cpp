@@ -22,11 +22,15 @@
 #include <QBoxLayout>
 #include <QCheckBox>
 #include <QDesktopServices>
+#include <QDialogButtonBox>
 #include <QHostInfo>
 #include <QInputDialog>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QPlainTextEdit>
 #include <QProcess>
+#include <QRadioButton>
+#include <QScopeGuard>
 #include <QSplitter>
 #include <QTextDocumentFragment>
 #include <QTextEdit>
@@ -58,6 +62,7 @@
 #include "gui/tag/TagView.h"
 #include "gui/widgets/ElidedLabel.h"
 #include "keeshare/KeeShare.h"
+#include "keys/PasswordKey.h"
 #include "remote/RemoteHandler.h"
 #include "remote/RemoteSettings.h"
 
@@ -75,9 +80,9 @@
 
 namespace
 {
-    /// A vault on the YubiKey is saved 0.25 s after the last request (yb
+    /// A vault on the security key is saved 0.25 s after the last request (yb
     /// spec 0051 S1): a change (which KeePassXC reports 150 ms after it is
-    /// made, hence 100 ms from the report), the end of a YubiKey
+    /// made, hence 100 ms from the report), the end of a device
     /// operation, or a request to save.
     constexpr int kDeviceAfterChangeMs = 100;
     constexpr int kDeviceSettleMs = 250;
@@ -280,6 +285,7 @@ DatabaseWidget::~DatabaseWidget()
     // or by its destructor. In the latter case, the ref counter may not be correctly maintained
     // if a copy of the QSharedPointer is created in any slots activated by the Database destructor.
     // More details: https://github.com/keepassxreboot/keepassxc/issues/6393.
+    clearPendingSecurityKey();
     m_db.clear();
 }
 
@@ -310,6 +316,25 @@ DatabaseWidget::Mode DatabaseWidget::currentMode() const
     }
 
     return mode;
+}
+
+void DatabaseWidget::setPendingSecurityKey(const QString& device, const QByteArray& keyFile)
+{
+    clearPendingSecurityKey();
+    if (device.isEmpty() || keyFile.isEmpty()) {
+        return;
+    }
+    m_pendingSecurityKey = device;
+    m_pendingKeyFile = keyFile;
+    m_pendingKey = m_db->key();
+}
+
+void DatabaseWidget::clearPendingSecurityKey()
+{
+    m_pendingSecurityKey.clear();
+    m_pendingKeyFile.fill('\0');
+    m_pendingKeyFile.clear();
+    m_pendingKey.reset();
 }
 
 bool DatabaseWidget::isLocked() const
@@ -391,6 +416,10 @@ QString DatabaseWidget::displayFileName() const
 QString DatabaseWidget::displayFilePath() const
 {
     if (m_db) {
+        // A vault on a security key names its device (yb spec 0056 S2).
+        if (DeviceStorage::isDeviceLocation(m_db->filePath())) {
+            return DeviceStorage::describeLocation(m_db->filePath());
+        }
         return m_db->canonicalFilePath();
     }
     return {};
@@ -1871,7 +1900,7 @@ void DatabaseWidget::onGroupChanged()
 }
 
 /**
- * A vault on the YubiKey failed to save while locking or closing (yb spec
+ * A vault on the security key failed to save while locking or closing (yb spec
  * 0047 S3): offer to retry, to save it to a file, or to discard the
  * changes, after a second confirmation.  Nothing is lost silently.
  *
@@ -1886,8 +1915,8 @@ bool DatabaseWidget::resolveFailedDeviceSave()
     while (true) {
         auto choice =
             MessageBox::question(this,
-                                 tr("Not saved to the YubiKey"),
-                                 tr("The database could not be saved to the YubiKey (see the message in "
+                                 tr("Not saved to the security key"),
+                                 tr("The database could not be saved to the security key (see the message in "
                                     "the window). Retry, save it to a file, or discard the changes?"),
                                  MessageBox::Retry | MessageBox::Save | MessageBox::Discard | MessageBox::Cancel,
                                  MessageBox::Retry);
@@ -1897,7 +1926,7 @@ bool DatabaseWidget::resolveFailedDeviceSave()
                 return true;
             }
         } else if (choice == MessageBox::Save) {
-            // Save As a file (or elsewhere on a YubiKey).
+            // Save As a file (or elsewhere on a security key).
             if (saveAs()) {
                 return true;
             }
@@ -1964,7 +1993,7 @@ void DatabaseWidget::onAutosaveDelayTimeout()
     }
 }
 
-/// The changes to a vault on the YubiKey have paused (yb spec 0050 S2): save
+/// The changes to a vault on the security key have paused (yb spec 0050 S2): save
 /// it, if its data changed.  A change of presentation alone (an expanded
 /// group, an entry moved) waits for Save, lock, close or exit (yb spec 0052
 /// S2).
@@ -1982,7 +2011,7 @@ void DatabaseWidget::onDeviceSaveDelayTimeout()
         return;
     }
     // Not in the middle of a dialog (a PIN prompt, a question), a reload,
-    // a save, or a YubiKey operation, nor right after one: later.
+    // a save, or a security key operation, nor right after one: later.
     const auto* storage = DeviceStorage::instance();
     if (QApplication::activeModalWidget() || m_reloading || isSaving() || storage->busy()
         || storage->msSinceLastOperation() < kDeviceSettleMs) {
@@ -2017,7 +2046,7 @@ void DatabaseWidget::onDeviceSaveDelayTimeout()
 }
 
 /// Save, after 0.25 s without another request (yb spec 0051 S1): Save on a
-/// vault on the YubiKey, so that a burst of saves makes one write.  Other
+/// vault on the security key, so that a burst of saves makes one write.  Other
 /// databases save at once.
 void DatabaseWidget::saveSoon()
 {
@@ -2236,7 +2265,7 @@ bool DatabaseWidget::lock()
     if (m_db->isModified()) {
         bool saved = false;
         // Attempt to save on exit, but don't block locking if it fails.  A
-        // vault on the YubiKey too (yb spec 0050 S2); if that fails, its
+        // vault on the security key too (yb spec 0050 S2); if that fails, its
         // user chooses (Retry, a file, Discard, Cancel).
         if (config()->get(Config::AutoSaveOnExit).toBool()
             || config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
@@ -2298,7 +2327,7 @@ bool DatabaseWidget::lock()
                && m_db->devicePresentationPending()) {
         // A change of presentation alone, as KeePassXC does for a file: a
         // regular save, but its failure (PIN prompt cancelled, touch
-        // refused, YubiKey gone, changed by another program) asks nothing
+        // refused, device gone, changed by another program) asks nothing
         // and does not stop the lock (yb spec 0052 S2).
         qCInfo(lcYubiKey).noquote()
             << QString("save: %1, trigger lock, close or exit (presentation only)").arg(m_db->filePath());
@@ -2309,10 +2338,13 @@ bool DatabaseWidget::lock()
         }
     }
 
-    // The device's PIN is held only while the database is unlocked.
-    QString serial, blob;
-    if (DeviceStorage::parse(m_db->filePath(), &serial, &blob)) {
-        DeviceStorage::instance()->forgetPin(serial);
+    // The device's PIN, and the store's management key its session keeps
+    // (yb spec 0056 S5), are held only while the database is unlocked:
+    // lock, idle lock, screen lock and close all come here.
+    QString device, blob;
+    if (DeviceStorage::parse(m_db->filePath(), &device, &blob)) {
+        DeviceStorage::instance()->forgetPin(device);
+        DeviceStorage::instance()->forgetManagementKey(device);
     }
 
     if (m_groupView->currentGroup()) {
@@ -2733,7 +2765,7 @@ bool DatabaseWidget::save()
         // Saving failed 3 times, issue a warning and attempt to resolve
         auto result = MessageBox::question(this,
                                            tr("Disable safe saves?"),
-                                           tr("KeePassXC has failed to save the database multiple times. "
+                                           tr("KeePassYB has failed to save the database multiple times. "
                                               "This is likely caused by file sync services holding a lock on "
                                               "the save file.\nDisable safe saves and try again?"),
                                            MessageBox::Disable | MessageBox::Cancel,
@@ -2772,12 +2804,44 @@ bool DatabaseWidget::saveAs()
         return false;
     }
 
-    // With a YubiKey set up for yb connected, it is offered next to a file.
+    // No automatic save while this one runs, as in save(): a save to a
+    // security key processes events for seconds, and the database's delayed
+    // "modified" signal would otherwise start a second Save As, with its own
+    // location question, in the middle of this one.
+    const bool blockedAutoSave = m_blockAutoSave;
+    m_blockAutoSave = true;
+    const auto unblock = qScopeGuard([this, blockedAutoSave] { m_blockAutoSave = blockedAutoSave; });
+
+    // With a security key set up for yb connected, it is offered next to a
+    // file.
     QString location;
-    if (!chooseSaveLocation(&location)) {
+    bool keyFile = false;
+    if (!chooseSaveLocation(&location, &keyFile)) {
         return false;
     }
     if (!location.isEmpty()) {
+        auto* storage = DeviceStorage::instance();
+        if (keyFile && !m_pendingKeyFile.isEmpty()) {
+            // The wizard's key file, already the vault's key: stored first
+            // (yb spec 0056 S3).
+            QString error;
+            if (!storage->storeKeyFile(location, m_pendingKeyFile, &error)) {
+                showMessage(error, MessageWidget::Error, true, MessageWidget::LongAutoHideTimeout);
+                return false;
+            }
+            clearPendingSecurityKey();
+        } else if (keyFile) {
+            // Unlocked by the security key: the key file is written first
+            // (yb spec 0056 S3).
+            if (!protectWithSecurityKey(location)) {
+                return false;
+            }
+        } else if (storage->hasKeyFile(location)) {
+            // Replacing a vault unlocked by the security key with one
+            // unlocked by its master password: its key file goes once the
+            // vault is written.
+            storage->switchToMasterPassword(m_db, location, m_db->key());
+        }
         QString errorMessage;
         if (!performSave(errorMessage, location)) {
             showMessage(tr("Writing the database failed: %1").arg(errorMessage),
@@ -2814,81 +2878,128 @@ bool DatabaseWidget::saveAs()
     return ok;
 }
 
+namespace
+{
+    /// How a vault first saved to a security key with a post-quantum store
+    /// will be unlocked (yb spec 0056 S3).  true: chosen, `keyFile` set.
+    bool askHowUnlocked(QWidget* parent, bool* keyFile)
+    {
+        QDialog dialog(parent);
+        dialog.setWindowTitle(DatabaseWidget::tr("Save database as"));
+        auto* layout = new QVBoxLayout(&dialog);
+        layout->addWidget(new QLabel(DatabaseWidget::tr("How will this vault be unlocked?"), &dialog));
+        auto* bySecurityKey =
+            new QRadioButton(DatabaseWidget::tr("With this security key (FIDO2 PIN and a touch)"), &dialog);
+        bySecurityKey->setChecked(true);
+        layout->addWidget(bySecurityKey);
+        auto* explanation = new QLabel(
+            DatabaseWidget::tr("A key file kept on the security key replaces the master password."), &dialog);
+        explanation->setWordWrap(true);
+        explanation->setIndent(24);
+        layout->addWidget(explanation);
+        auto* byPassword = new QRadioButton(DatabaseWidget::tr("With a master password"), &dialog);
+        layout->addWidget(byPassword);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+        QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+        if (dialog.exec() != QDialog::Accepted) {
+            return false;
+        }
+        *keyFile = bySecurityKey->isChecked();
+        return true;
+    }
+} // namespace
+
 /**
- * Where Save As writes: when a YubiKey set up for yb is connected, ask
- * whether to save on it (and under which name) or to a file.
+ * Where Save As writes: when a security key set up for yb is connected, ask
+ * whether to save on it (which one, under which name, and how the vault
+ * will be unlocked) or to a file.
  *
- * @param location the YubiKey location chosen, or empty for a file
+ * @param location the device location chosen, or empty for a file
+ * @param keyFile whether the vault will be unlocked by the security key (a
+ *        key file kept on it, yb spec 0056 S3) rather than its master password
  * @return false if the user cancelled
  */
-bool DatabaseWidget::chooseSaveLocation(QString* location)
+bool DatabaseWidget::chooseSaveLocation(QString* location, bool* keyFile)
 {
     location->clear();
-    QString error;
-    DeviceStorage::Status status;
-    // The YubiKey as it is now (yb spec 0050 S1).
-    DeviceStorage::instance()->refresh({});
-    auto vaults = DeviceStorage::instance()->listVaults({}, &error, &status);
-    const bool severalYubiKeys = status == DeviceStorage::SeveralDevices;
-    if (!error.isEmpty() && !severalYubiKeys) {
-        // No YubiKey (or no yb store on it): a file, as always.
-        return true;
-    }
+    *keyFile = false;
+    auto* storage = DeviceStorage::instance();
+    const auto devices = storage->listDevices();
 
-    const auto aFile = tr("A file…");
-    const auto onYubiKey = tr("On the YubiKey…");
-    const auto otherYubiKey = tr("On a YubiKey chosen by serial number…");
-    // The serial number only matters to choose among several YubiKeys.
-    QStringList choices{aFile};
-    if (severalYubiKeys) {
-        choices << otherYubiKey;
+    // A key set since the wizard (Database settings): the key file no
+    // longer opens the vault, which is saved as any other.
+    if (!m_pendingSecurityKey.isEmpty() && m_db->key() != m_pendingKey) {
+        clearPendingSecurityKey();
+    }
+    // Chosen in the wizard (yb spec 0056 S3): that security key, and no
+    // master password to fall back to, so never a file.
+    const bool pending = !m_pendingSecurityKey.isEmpty();
+    int index = -1;
+    if (pending) {
+        for (int i = 0; i < devices.size(); ++i) {
+            if (devices.at(i).id() == m_pendingSecurityKey) {
+                index = i;
+            }
+        }
+        if (index < 0) {
+            showMessage(tr("Plug in %1 to save this vault: it will be unlocked by it.")
+                            .arg(DeviceStorage::deviceName(m_pendingSecurityKey)),
+                        MessageWidget::Error);
+            return false;
+        }
     } else {
-        choices << onYubiKey;
-    }
-    bool ok = false;
-    const auto choice =
-        QInputDialog::getItem(this,
-                              tr("Save database as"),
-                              severalYubiKeys ? tr("Save (several YubiKeys are connected):") : tr("Save:"),
-                              choices,
-                              0,
-                              false,
-                              &ok);
-    if (!ok) {
-        return false;
-    }
-    if (choice == aFile) {
-        return true;
-    }
+        if (devices.isEmpty()) {
+            // No security key (or no yb store on one): a file, as always.
+            return true;
+        }
 
-    QString serial;
-    if (choice == otherYubiKey) {
-        serial = QInputDialog::getText(
-                     this, tr("Save database as"), tr("YubiKey serial number:"), QLineEdit::Normal, {}, &ok)
-                     .trimmed();
-        if (!ok || serial.isEmpty()) {
+        // Each device named by its family and serial (yb spec 0056 S2).
+        const auto aFile = tr("A file…");
+        QStringList choices{aFile};
+        for (const auto& device : devices) {
+            choices << tr("On %1…").arg(device.title());
+        }
+        bool ok = false;
+        const auto choice = QInputDialog::getItem(this, tr("Save database as"), tr("Save:"), choices, 0, false, &ok);
+        if (!ok) {
             return false;
         }
-        DeviceStorage::instance()->refresh(serial);
-        vaults = DeviceStorage::instance()->listVaults(serial, &error);
-        if (!error.isEmpty()) {
-            showMessage(error, MessageWidget::Error);
-            return false;
+        index = choices.indexOf(choice) - 1;
+        if (index < 0) {
+            return true;
         }
+    }
+    const auto& device = devices.at(index);
+
+    QString error;
+    // The device as it is now (yb spec 0050 S1).
+    storage->refresh(device.id());
+    const auto vaults = storage->listVaults(device.id(), &error);
+    if (!error.isEmpty()) {
+        showMessage(error, MessageWidget::Error);
+        return false;
     }
 
     auto suggested = DeviceStorage::vaultName(m_db->metadata()->name());
     if (suggested.isEmpty()) {
         suggested = DeviceStorage::vaultName(tr("Passwords"));
     }
-    const auto input = QInputDialog::getText(
-        this, tr("Save database as"), tr("Name on the YubiKey:"), QLineEdit::Normal, suggested, &ok);
-    if (!ok) {
-        return false;
+    // The wizard named the vault already: asked again only when the name is
+    // taken.
+    auto input = suggested;
+    if (!pending || vaults.contains(suggested)) {
+        bool ok = false;
+        input = QInputDialog::getText(
+            this, tr("Save database as"), tr("Name on %1:").arg(device.name()), QLineEdit::Normal, suggested, &ok);
+        if (!ok) {
+            return false;
+        }
     }
     const auto name = DeviceStorage::vaultName(input);
     if (name.isEmpty()) {
-        showMessage(tr("A database on a YubiKey needs a name without \"/\", of at most 255 bytes."),
+        showMessage(tr("A database on a security key needs a name without \"/\", of at most 255 bytes."),
                     MessageWidget::Error);
         return false;
     }
@@ -2896,7 +3007,7 @@ bool DatabaseWidget::chooseSaveLocation(QString* location)
         auto answer = MessageBox::question(
             this,
             tr("Replace database?"),
-            tr("A database named %1 is already on the YubiKey. Replace it?").arg(name.toHtmlEscaped()),
+            tr("A database named %1 is already on %2. Replace it?").arg(name.toHtmlEscaped(), device.name()),
             MessageBox::Overwrite | MessageBox::Cancel,
             MessageBox::Cancel);
         if (answer != MessageBox::Overwrite) {
@@ -2904,7 +3015,62 @@ bool DatabaseWidget::chooseSaveLocation(QString* location)
         }
     }
 
-    *location = DeviceStorage::location(serial, name);
+    const auto chosen = DeviceStorage::location(device.id(), name);
+    // A post-quantum store (not on Windows yet) may keep the vault's key
+    // file: ask how the vault will be unlocked.  A legacy store offers only
+    // the master password (yb spec 0056 S3).
+    if (pending) {
+        if (!storage->canUseKeyFile(chosen)) {
+            showMessage(tr("%1 can no longer keep the vault's key file: set a master password (Database settings, "
+                           "Security), then save.")
+                            .arg(device.name()),
+                        MessageWidget::Error);
+            return false;
+        }
+        *keyFile = true;
+    } else if (storage->canUseKeyFile(chosen)) {
+        if (!askHowUnlocked(this, keyFile)) {
+            return false;
+        }
+        // A vault unlocked by its security key has no master password to
+        // take along.
+        if (!*keyFile && storage->hasKeyFile(m_db->filePath())) {
+            showMessage(tr("This vault has no master password: set one first (Database settings, Security), or "
+                           "let the security key unlock the copy."),
+                        MessageWidget::Error);
+            return false;
+        }
+    }
+    *location = chosen;
+    return true;
+}
+
+/**
+ * Make the vault unlocked by the security key at `location` (yb spec 0056
+ * S3): a key file replaces the master password (the user is told), its
+ * recovery copy is asked for, and it is written to the device; the caller
+ * then saves the vault.
+ */
+bool DatabaseWidget::protectWithSecurityKey(const QString& location)
+{
+    bool hadPassword = false;
+    if (m_db->key()) {
+        for (const auto& key : m_db->key()->keys()) {
+            hadPassword |= key->uuid() == PasswordKey::UUID;
+        }
+    }
+    if (hadPassword) {
+        MessageBox::information(this,
+                                tr("Master password replaced"),
+                                tr("%1 will be unlocked by the security key: a key file kept on it replaces the "
+                                   "master password you set.")
+                                    .arg(DeviceStorage::describeLocation(location).toHtmlEscaped()));
+    }
+    QString error;
+    if (!DeviceStorage::instance()->protectWithKeyFile(m_db, location, &error)) {
+        showMessage(error, MessageWidget::Error, true, MessageWidget::LongAutoHideTimeout);
+        return false;
+    }
     return true;
 }
 

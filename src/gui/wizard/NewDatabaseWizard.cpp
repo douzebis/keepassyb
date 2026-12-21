@@ -20,6 +20,7 @@
 #include "NewDatabaseWizardPageEncryption.h"
 #include "NewDatabaseWizardPageMetaData.h"
 
+#include "core/DeviceStorage.h"
 #include "core/Global.h"
 #include "core/Group.h"
 
@@ -36,15 +37,18 @@ NewDatabaseWizard::NewDatabaseWizard(QWidget* parent)
 
     // clang-format off
     m_pages << new NewDatabaseWizardPageMetaData()
-            << new NewDatabaseWizardPageEncryption()
-            << new NewDatabaseWizardPageDatabaseKey();
+            << new NewDatabaseWizardPageEncryption();
     // clang-format on
+    // With a security key that can keep the vault's key file connected, the
+    // credentials page asks how the vault will be unlocked (yb spec 0056 S3).
+    m_keyPage = new NewDatabaseWizardPageDatabaseKey(DeviceStorage::instance()->keyFileDevices());
+    m_pages << m_keyPage.data();
 
     for (const auto& page : asConst(m_pages)) {
         addPage(page);
     }
 
-    setWindowTitle(tr("Create a new KeePassXC database…"));
+    setWindowTitle(tr("Create a new KeePassYB database…"));
 
     Q_INIT_RESOURCE(wizard);
     setPixmap(QWizard::BackgroundPixmap, QPixmap(":/wizard/background-pixmap.png"));
@@ -80,6 +84,24 @@ QSharedPointer<Database> NewDatabaseWizard::takeDatabase()
     auto tmpPointer = m_db;
     m_db.reset();
     return tmpPointer;
+}
+
+/**
+ * @return the security key that will unlock the vault (`<family>/<serial>`,
+ *         yb spec 0056 S3), or empty: its master password
+ */
+QString NewDatabaseWizard::securityKey() const
+{
+    return m_keyPage ? m_keyPage->securityKey() : QString();
+}
+
+/**
+ * @return the key file made for that security key, to be stored there
+ *         before the vault; the wizard keeps no copy
+ */
+QByteArray NewDatabaseWizard::takeKeyFile()
+{
+    return m_keyPage ? m_keyPage->takeKeyFile() : QByteArray();
 }
 
 void NewDatabaseWizard::initializePage(int id)
