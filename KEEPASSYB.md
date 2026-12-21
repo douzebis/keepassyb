@@ -193,6 +193,16 @@ the security key alone instead of a master password.  (Spec 0056 S3-S6.)
 
 ## Build, CI, tests
 
+- **Nix:** `nix-build` builds the package (its tests included) from this
+  tree, with the nixpkgs-ready recipe in `nix/package.nix` (modeled on
+  nixpkgs' `keepassxc`; the browser integration and the Secret Service
+  are off, as their names are KeePassXC's).  `nix-shell` gives the
+  development shell (CMake, Qt 6, libyubiblob, ninja, clang-format, gdb,
+  xvfb-run; `NIXSHELL_REPO` set).  libyubiblob isn't in nixpkgs yet: both
+  take it from the yb checkout next to this repository (`../yb`, or
+  `--arg yb /path/to/yb`), with the nixpkgs yb pins.  Once libyubiblob is
+  in nixpkgs, `nix/package.nix` can go to `pkgs/by-name/ke/keepassyb/`
+  as it is.
 - **CI** (`.github/workflows/keepassyb.yaml`): Linux (yb's Nix build
   shell, tests under a virtual X server), macOS (Homebrew), Windows (Qt
   and vcpkg; legacy stores only), with libyubiblob built from yb at

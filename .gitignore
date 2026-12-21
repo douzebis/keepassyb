@@ -32,3 +32,5 @@ out/
 # vcpkg
 vcpkg_installed*/
 
+result
+result-*

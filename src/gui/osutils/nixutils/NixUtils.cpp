@@ -74,7 +74,12 @@ NixUtils::NixUtils(QObject* parent)
     : OSUtilsBase(parent)
 {
 #ifdef WITH_X11
-    if (auto* native = qGuiApp->nativeInterface<QNativeInterface::QX11Application>()) {
+    // Qt's offscreen platform (headless tests, the Nix build) offers the X11
+    // interface without a display: DefaultRootWindow() would then read a
+    // null pointer.  Without a display, global shortcuts are off (dpy stays
+    // null, which registerGlobalShortcut checks).
+    auto* native = qGuiApp->nativeInterface<QNativeInterface::QX11Application>();
+    if (native && native->display()) {
         dpy = native->display();
         rootWindow = DefaultRootWindow(dpy);
     }
