@@ -6,7 +6,7 @@
 # License.
 
 # KeePassYB's CI (yb spec 0046 S6): build and test on Linux and macOS,
-# with libyubiblob built from yb's source at YB_REV (0.5 or later: snapshot
+# with libyubiblob built from yb's source at YB_REV (0.7 or later: snapshot
 # sessions, IF_UNCHANGED, the end of a touch; yb specs 0048 to 0051).
 #
 # - Linux: yb's build shell (Nix, contrib/keepassxc/shell.nix), as on a
@@ -29,7 +29,7 @@ permissions:
 
 env:
   # yb's commit providing libyubiblob and the build shell; bumped with yb.
-  YB_REV: a9132718d6a76ffc28bad410d8dc2f9141788e9d
+  YB_REV: b62ad0428ef404e003819fe7e1fd64ff7e01227e # v0.9.0
   # The Nix build's Rust, as yb's own CI uses.
   RUST_TOOLCHAIN: "1.98.1"
   CARGO_C_VERSION: "0.10.22"
