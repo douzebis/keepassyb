@@ -563,15 +563,12 @@ include_directories(SYSTEM ${MINIZIP_INCLUDE_DIR})
 # Find libyubiblob (yb) for databases stored on a security key
 if(KPXC_FEATURE_YUBIBLOB)
     find_package(PkgConfig REQUIRED)
-    # 0.7: device families and labels, `<family>/<serial>` sessions, the
-    # cached management key (yb spec 0056); 0.5: the end of a touch (yb
-    # spec 0051 S5); 0.4: snapshot sessions and IF_UNCHANGED (yb specs 0049,
-    # 0050).  The
-    # library's path is cached apart from the rest, and not looked for
-    # again: drop it, so that a new libyubiblob (a new Nix store path) is
-    # the one linked, as its header is the one compiled with.
+    # 0.8: the C ABI 4 (yb spec 0066).  The library's path is cached apart
+    # from the rest, and not looked for again: drop it, so that a new
+    # libyubiblob (a new Nix store path) is the one linked, as its header is
+    # the one compiled with.
     unset(pkgcfg_lib_YUBIBLOB_yubiblob CACHE)
-    pkg_check_modules(YUBIBLOB REQUIRED IMPORTED_TARGET yubiblob>=0.7)
+    pkg_check_modules(YUBIBLOB REQUIRED IMPORTED_TARGET yubiblob>=0.8)
     message(STATUS "Using libyubiblob ${YUBIBLOB_VERSION}")
 endif()
 

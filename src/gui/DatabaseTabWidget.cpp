@@ -159,12 +159,15 @@ void DatabaseTabWidget::openDatabase()
     const auto aFile = tr("A file…");
     QStringList choices{aFile};
     QStringList locations{QString()};
+    // Keys whose store can't be read, e.g. a legacy store, and why.
+    QStringList problems;
     for (const auto& device : devices) {
         QString error;
         // The device as it is now (yb spec 0050 S1).
         storage->refresh(device.id());
         const auto vaults = storage->listVaults(device.id(), &error);
         if (!error.isEmpty()) {
+            problems << tr("%1: %2").arg(device.title(), error);
             continue;
         }
         for (const auto& vault : vaults) {
@@ -173,7 +176,11 @@ void DatabaseTabWidget::openDatabase()
         }
     }
 
-    const auto label = choices.size() == 1 ? tr("Open (no vault on the security key yet):") : tr("Open:");
+    if (!problems.isEmpty()) {
+        emit messageGlobal(problems.join("\n"), MessageWidget::Warning);
+    }
+    const auto label =
+        choices.size() == 1 && problems.isEmpty() ? tr("Open (no vault on the security key yet):") : tr("Open:");
     bool ok = false;
     const auto choice = QInputDialog::getItem(this, tr("Open database"), label, choices, 0, false, &ok);
     if (!ok) {

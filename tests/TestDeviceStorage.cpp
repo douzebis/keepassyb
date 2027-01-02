@@ -44,13 +44,11 @@ using namespace fakedevice;
 
 namespace
 {
-    /// A vault unlocked by the security key, in a post-quantum store, made
-    /// as KeePassYB makes it (yb spec 0056 S3): a recovery copy accepted,
+    /// A vault unlocked by the security key, made as KeePassYB makes it (yb
+    /// spec 0056 S3): a recovery copy accepted,
     /// the key file written, then the vault.
     void createKeyFileVault(const QString& name)
     {
-        fake->kind = DeviceStorage::StoreKind::PostQuantum;
-        DeviceStorage::instance()->clearCache(); // a reformat, for the caches
         DeviceStorage::instance()->setRecoveryCopyPrompt(
             [](const QString&, const QByteArray&, const QString&) { return true; });
         auto db = newDatabase(name);
@@ -102,7 +100,7 @@ void TestDeviceStorage::init()
     resetDevices();
     auto* storage = DeviceStorage::instance();
     storage->setBackend(std::make_unique<FakeBackend>());
-    storage->setPinPrompt([](const QString&, DeviceStorage::StoreKind) { return Pin; });
+    storage->setPinPrompt([](const QString&) { return Pin; });
     storage->setUnverifiedReadPrompt({});
     storage->setRecoveryCopyPrompt({});
     storage->setNotice({});
@@ -202,8 +200,7 @@ void TestDeviceStorage::testDevicePresentation()
     QCOMPARE(DeviceStorage::describeLocation("yb:etoken/433RFL61/vault.kdbx"),
              QString("vault.kdbx on eToken Fusion 433RFL61"));
 
-    auto* etoken = addDevice(DeviceStorage::Family::ETokenFusion, "433RFL61");
-    etoken->kind = DeviceStorage::StoreKind::PostQuantum;
+    addDevice(DeviceStorage::Family::ETokenFusion, "433RFL61");
     QStringList shown;
     QStringList asked;
     DeviceStorage::instance()->setProgress([&shown](const QString& text, bool now) {
@@ -211,7 +208,7 @@ void TestDeviceStorage::testDevicePresentation()
             shown << text;
         }
     });
-    DeviceStorage::instance()->setPinPrompt([&asked](const QString& device, DeviceStorage::StoreKind) {
+    DeviceStorage::instance()->setPinPrompt([&asked](const QString& device) {
         asked << device;
         return Pin;
     });
@@ -240,8 +237,8 @@ void TestDeviceStorage::testVaultName()
 }
 
 /// A database saved to the device and opened from it.  It is stored
-/// unencrypted by yb (its master key encrypts it), so a vault of a legacy
-/// store opens without the PIN.
+/// unencrypted by yb (its master key encrypts it), so it opens without the
+/// PIN.
 void TestDeviceStorage::testSaveAndOpen()
 {
     saveNewDatabase("on the YubiKey");
@@ -252,7 +249,7 @@ void TestDeviceStorage::testSaveAndOpen()
     DeviceStorage::instance()->clearCache();
     DeviceStorage::instance()->forgetPin(DeviceId);
     int prompts = 0;
-    DeviceStorage::instance()->setPinPrompt([&prompts](const QString&, DeviceStorage::StoreKind) {
+    DeviceStorage::instance()->setPinPrompt([&prompts](const QString&) {
         ++prompts;
         return Pin;
     });
@@ -316,55 +313,55 @@ void TestDeviceStorage::testStoreFullKeepsTheDatabaseModified()
     QVERIFY(!db->isModified());
 }
 
-/// The PIN is asked when first needed, then held; forgetting it (at lock)
-/// makes the next save ask again.
+/// The PIN is asked when first needed, then held; a save that needs none
+/// (the session keeps the management key) asks for none; once both are
+/// forgotten (at lock), the next save asks again.
 void TestDeviceStorage::testPinIsAskedOnceAndForgotten()
 {
+    auto* storage = DeviceStorage::instance();
     int prompts = 0;
-    DeviceStorage::instance()->setPinPrompt([&prompts](const QString&, DeviceStorage::StoreKind) {
+    storage->setPinPrompt([&prompts](const QString&) {
         ++prompts;
         return Pin;
     });
     saveNewDatabase("one");
     saveNewDatabase("two");
     QCOMPARE(prompts, 1);
-    DeviceStorage::instance()->forgetPin(DeviceId);
+    storage->forgetPin(DeviceId);
     saveNewDatabase("three");
+    QCOMPARE(prompts, 1);
+    storage->forgetPin(DeviceId);
+    storage->forgetManagementKey(DeviceId);
+    saveNewDatabase("four");
     QCOMPARE(prompts, 2);
 
     // A cancelled prompt fails the save, and nothing is stored.
-    DeviceStorage::instance()->forgetPin(DeviceId);
-    DeviceStorage::instance()->setPinPrompt([](const QString&, DeviceStorage::StoreKind) { return QString(); });
+    storage->forgetPin(DeviceId);
+    storage->forgetManagementKey(DeviceId);
+    storage->setPinPrompt([](const QString&) { return QString(); });
     auto db = QSharedPointer<Database>::create();
     db->setKey(key());
     QString error;
     QVERIFY(!db->saveAs(Location, Database::Atomic, {}, &error));
-    QCOMPARE(fake->stores, 3);
+    QCOMPARE(fake->stores, 4);
 }
 
 /// Reading only the public headers (no key: KeePassXC restoring tabs at
-/// start-up) never asks for the PIN: a legacy store's vault is read
-/// without it, a post-quantum store's is not read; unlocking asks once.
+/// start-up) never asks for the PIN, and neither does unlocking a KDBX 4
+/// vault with its master password.
 void TestDeviceStorage::testHeaderReadDoesNotAskForThePin()
 {
     saveNewDatabase("restored");
     DeviceStorage::instance()->clearCache();
     DeviceStorage::instance()->forgetPin(DeviceId);
     int prompts = 0;
-    DeviceStorage::instance()->setPinPrompt([&prompts](const QString&, DeviceStorage::StoreKind) {
+    DeviceStorage::instance()->setPinPrompt([&prompts](const QString&) {
         ++prompts;
         return Pin;
     });
 
-    // Legacy: read without the PIN (the vault is unencrypted).
+    // Read with the checksum only.
     QString error;
-    QSharedPointer<Database>::create()->open(Location, nullptr, &error);
-    QCOMPARE(prompts, 0);
-    QCOMPARE(fake->fetches, 0);
-
-    // Post-quantum, KDBX 4: read with the checksum only, no PIN either.
-    fake->kind = DeviceStorage::StoreKind::PostQuantum;
-    DeviceStorage::instance()->clearCache(); // a reformat, for the caches
     QSharedPointer<Database>::create()->open(Location, nullptr, &error);
     QCOMPARE(prompts, 0);
     QCOMPARE(fake->fetches, 0);
@@ -384,21 +381,18 @@ void TestDeviceStorage::testMissingVault()
 }
 
 /// A wrong PIN fails with the tries left, and is forgotten: the next
-/// operation asks again.  (A post-quantum store and a vault stored
-/// encrypted by an older version: reading it needs the PIN.)
+/// operation asks again.  (A vault stored encrypted by an older version:
+/// reading it needs the PIN.)
 void TestDeviceStorage::testWrongPin()
 {
     saveNewDatabase("pin");
     fake->encrypted.insert("Passwords.kdbx");
     yubiKeyChanged();
-    fake->kind = DeviceStorage::StoreKind::PostQuantum;
-    DeviceStorage::instance()->clearCache(); // a reformat, for the caches
     DeviceStorage::instance()->clearCache();
     DeviceStorage::instance()->forgetPin(DeviceId);
     QStringList answers{"000000", Pin};
     int prompts = 0;
-    DeviceStorage::instance()->setPinPrompt(
-        [&](const QString&, DeviceStorage::StoreKind) { return answers.value(prompts++); });
+    DeviceStorage::instance()->setPinPrompt([&](const QString&) { return answers.value(prompts++); });
 
     auto db = QSharedPointer<Database>::create();
     QString error;
@@ -448,22 +442,19 @@ void TestDeviceStorage::testEncryptedVaultIsRewrittenUnencrypted()
     QCOMPARE(notices.size(), 1);
 }
 
-/// A post-quantum store: a KDBX 4 vault opens with no PIN and no touch
-/// (yb spec 0047 S4); saving asks for the FIDO2 PIN (named so) and one
-/// touch, which the user is told about.
-void TestDeviceStorage::testPostQuantumAsksFido2PinAndTouch()
+/// A KDBX 4 vault opens with no PIN and no touch (yb spec 0047 S4); saving
+/// asks for the PIN and one touch, which the user is told about.
+void TestDeviceStorage::testSavingAsksForThePinAndATouch()
 {
-    fake->kind = DeviceStorage::StoreKind::PostQuantum;
-    DeviceStorage::instance()->clearCache(); // a reformat, for the caches
-    QList<DeviceStorage::StoreKind> asked;
-    DeviceStorage::instance()->setPinPrompt([&asked](const QString&, DeviceStorage::StoreKind kind) {
-        asked << kind;
+    QStringList asked;
+    DeviceStorage::instance()->setPinPrompt([&asked](const QString& device) {
+        asked << device;
         return Pin;
     });
     int notices = 0;
     DeviceStorage::instance()->setTouchNotice([&notices] { ++notices; });
-    saveNewDatabase("pq");
-    QCOMPARE(asked, QList<DeviceStorage::StoreKind>{DeviceStorage::StoreKind::PostQuantum});
+    saveNewDatabase("saved");
+    QCOMPARE(asked, QStringList({"YubiKey 12345678"}));
     QCOMPARE(fake->assertions, 1);
     QCOMPARE(notices, 1);
 
@@ -472,14 +463,14 @@ void TestDeviceStorage::testPostQuantumAsksFido2PinAndTouch()
     auto db = QSharedPointer<Database>::create();
     QString error;
     QVERIFY2(db->open(Location, key(), &error), qPrintable(error));
-    QCOMPARE(db->metadata()->name(), QString("pq"));
+    QCOMPARE(db->metadata()->name(), QString("saved"));
     QCOMPARE(asked.size(), 1);
     QCOMPARE(fake->assertions, 1);
     QCOMPARE(fake->fetches, 0);
     QCOMPARE(fake->unverifiedFetches, 1);
 }
 
-/// A locked YubiKey (post-quantum store).  A KDBX 4 vault opens anyway,
+/// A locked YubiKey.  A KDBX 4 vault opens anyway,
 /// with no PIN and no question (yb spec 0047 S4).  A KDBX 3.1 vault needs
 /// the full check, so it is read without it only if the user agrees, the
 /// prompt being told it is KDBX 3.1 (yb spec 0044, 0046 S2).
@@ -498,8 +489,6 @@ void TestDeviceStorage::testLockedYubiKeyFallback()
         yubiKeyChanged();
         yubiKeyChanged();
     };
-    fake->kind = DeviceStorage::StoreKind::PostQuantum;
-    DeviceStorage::instance()->clearCache(); // a reformat, for the caches
     fake->locked = DeviceStorage::PinBlocked;
     int prompts = 0;
     bool sawKdbx3 = false;
@@ -538,17 +527,83 @@ void TestDeviceStorage::testLockedYubiKeyFallback()
     QCOMPARE(prompts, 2);
 }
 
-/// A legacy store's vault opens without the PIN even when the PIN is
-/// blocked: nothing to fall back from.
-void TestDeviceStorage::testLegacyVaultOpensWithLockedYubiKey()
+/// A legacy store is refused, with what to do, and nothing in it is read or
+/// written (yb spec 0066); once the key has a new store, it is used.
+void TestDeviceStorage::testLegacyStoreIsRefused()
 {
     saveNewDatabase("legacy");
-    fake->locked = DeviceStorage::PinBlocked;
-    DeviceStorage::instance()->clearCache();
-    auto db = QSharedPointer<Database>::create();
+    auto* storage = DeviceStorage::instance();
+    storage->clearCache();
+    fake->legacy = true;
+    fake->unverifiedFetches = 0;
+    fake->writes.clear();
+
     QString error;
+    auto db = QSharedPointer<Database>::create();
+    QVERIFY(!db->open(Location, key(), &error));
+    QVERIFY2(error.contains("yb fetch") && error.contains("yb format"), qPrintable(error));
+    DeviceStorage::Status status;
+    QVERIFY(storage->listVaults(DeviceId, &error, &status).isEmpty());
+    QCOMPARE(status, DeviceStorage::LegacyStore);
+    QVERIFY(error.contains("yb fetch"));
+    QVERIFY(!newDatabase("new")->saveAs(Location, Database::Atomic, {}, &error));
+    QVERIFY2(error.contains("yb fetch"), qPrintable(error));
+    QCOMPARE(fake->unverifiedFetches, 0);
+    QVERIFY(fake->writes.isEmpty());
+
+    fake->legacy = false;
     QVERIFY2(db->open(Location, key(), &error), qPrintable(error));
-    QCOMPARE(db->metadata()->name(), QString("legacy"));
+}
+
+/// A save canceled while the security key waits for a touch writes nothing
+/// and leaves the database modified; the next one is not canceled.
+/// Quitting cancels what runs too.
+void TestDeviceStorage::testCanceledSaveWritesNothing()
+{
+    auto* storage = DeviceStorage::instance();
+    for (const bool quit : {false, true}) {
+        saveNewDatabase("before");
+        auto db = QSharedPointer<Database>::create();
+        QString error;
+        QVERIFY2(db->open(Location, key(), &error), qPrintable(error));
+        storage->forgetManagementKey(DeviceId);
+        const auto onCard = fake->blobs.value("Passwords.kdbx");
+        db->metadata()->setName("after");
+
+        storage->setTouchNotice([&] {
+            if (quit) {
+                storage->setQuitting(true);
+            } else {
+                storage->cancelOperation();
+            }
+        });
+        QVERIFY(!db->save(Database::Atomic, {}, &error));
+        QVERIFY2(error.contains("Canceled"), qPrintable(error));
+        QCOMPARE(fake->blobs.value("Passwords.kdbx"), onCard);
+        QVERIFY(db->isModified());
+
+        storage->setTouchNotice({});
+        QVERIFY2(db->save(Database::Atomic, {}, &error), qPrintable(error));
+        QVERIFY(fake->blobs.value("Passwords.kdbx") != onCard);
+        storage->setQuitting(false);
+    }
+}
+
+/// Several security keys connected: the touch that tells this one from the
+/// others is announced as such, before the one that saves.
+void TestDeviceStorage::testSelectionTouchIsAnnounced()
+{
+    fake->selectionTouch = true;
+    QStringList touches;
+    DeviceStorage::instance()->setProgress([&touches](const QString& text, bool now) {
+        if (now) {
+            touches << text;
+        }
+    });
+    saveNewDatabase("selected");
+    QCOMPARE(touches,
+             QStringList({"Touch YubiKey 12345678 to tell it from the other security keys.",
+                          "Touch your YubiKey to save Passwords.kdbx."}));
 }
 
 /// Opening a vault reads the YubiKey once (yb spec 0050 S1): the unlock
@@ -556,7 +611,6 @@ void TestDeviceStorage::testLegacyVaultOpensWithLockedYubiKey()
 void TestDeviceStorage::testOneReadToOpen()
 {
     saveNewDatabase("one read");
-    fake->kind = DeviceStorage::StoreKind::PostQuantum;
     fake->blobs.insert("Passwords.passwd", "secret");
     yubiKeyChanged();
     auto* storage = DeviceStorage::instance();
@@ -664,7 +718,6 @@ void TestDeviceStorage::testNothingReachesTheYubiKeyWhenQuitting()
     storage->clearCache();
     storage->setQuitting(true);
     fake->lists = 0;
-    fake->kinds = 0;
 
     QByteArray data;
     QString error;
@@ -672,7 +725,7 @@ void TestDeviceStorage::testNothingReachesTheYubiKeyWhenQuitting()
     QVERIFY(storage->listVaults(DeviceId, &error).isEmpty());
     QVERIFY(!storage->vaultStatus(Location).keyFile);
     QVERIFY(storage->listDevices(&error).isEmpty());
-    QCOMPARE(fake->lists + fake->kinds, 0);
+    QCOMPARE(fake->lists, 0);
 
     const auto stores = fake->stores;
     QVERIFY2(storage->write(Location, "bytes", &error), qPrintable(error));
@@ -698,15 +751,13 @@ void TestDeviceStorage::testOperationsRunOffTheGuiThread()
 /// waits for, then its end (yb spec 0047 S4).
 void TestDeviceStorage::testProgress()
 {
-    fake->kind = DeviceStorage::StoreKind::PostQuantum;
-    DeviceStorage::instance()->clearCache(); // a reformat, for the caches
     QStringList shown;
     // "!": shown at once (a touch, yb spec 0051 S5).
     DeviceStorage::instance()->setProgress(
         [&shown](const QString& text, bool now) { shown << (now ? "!" + text : text); });
     // The PIN prompt is not shown under the (modal) progress dialog: it is
     // hidden first, and comes back after.
-    DeviceStorage::instance()->setPinPrompt([&shown](const QString&, DeviceStorage::StoreKind) {
+    DeviceStorage::instance()->setPinPrompt([&shown](const QString&) {
         shown << "PIN?";
         return Pin;
     });
@@ -836,13 +887,11 @@ void TestDeviceStorage::testNoHistoryWhenFirstSavedToAYubiKey()
 /// A vault unlocked by the security key (yb spec 0056 S3): nothing is
 /// written without a recovery copy or the explicit confirmation; then the
 /// key file is written, encrypted, before the vault, unencrypted; the vault
-/// stays standard KeePass (the recovery copy, or its hexadecimal form,
-/// opens it); a legacy store offers only the master password.
+/// stays standard KeePass (the recovery copy, or its hexadecimal form, opens
+/// it).
 void TestDeviceStorage::testCreateVaultUnlockedBySecurityKey()
 {
-    fake->kind = DeviceStorage::StoreKind::PostQuantum;
     auto* storage = DeviceStorage::instance();
-    storage->clearCache(); // a reformat, for the caches
     auto db = newDatabase("by key file");
     QString error;
 
@@ -901,13 +950,6 @@ void TestDeviceStorage::testCreateVaultUnlockedBySecurityKey()
         QVERIFY2(opened->open(Location, withCopy, &error), qPrintable(error));
         QCOMPARE(opened->metadata()->name(), QString("by key file"));
     }
-
-    // A legacy store: the master password only.
-    fake->kind = DeviceStorage::StoreKind::Legacy;
-    storage->clearCache(); // a reformat, for the caches
-    QVERIFY(!storage->canUseKeyFile(Location));
-    QVERIFY(!storage->vaultStatus(Location).canUseKeyFile);
-    QVERIFY(!storage->protectWithKeyFile(newDatabase("legacy"), Location, &error));
 }
 
 /// Opening a vault unlocked by the security key takes one FIDO2 assertion
@@ -922,7 +964,7 @@ void TestDeviceStorage::testOpenWithKeyFileTakesOneAssertion()
     fake->fetched.clear();
     int prompts = 0;
     auto* storage = DeviceStorage::instance();
-    storage->setPinPrompt([&prompts](const QString&, DeviceStorage::StoreKind) {
+    storage->setPinPrompt([&prompts](const QString&) {
         ++prompts;
         return Pin;
     });
@@ -1030,7 +1072,6 @@ void TestDeviceStorage::testSwitchToMasterPasswordKeepsTheVaultOpenable()
 void TestDeviceStorage::testObsoletePasswordIsNeverRead()
 {
     saveNewDatabase("passwd");
-    fake->kind = DeviceStorage::StoreKind::PostQuantum;
     fake->blobs.insert("Passwords.passwd", "master\n");
     fake->encrypted.insert("Passwords.passwd");
     restart();

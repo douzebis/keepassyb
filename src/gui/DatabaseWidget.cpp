@@ -2880,8 +2880,7 @@ bool DatabaseWidget::saveAs()
 
 namespace
 {
-    /// How a vault first saved to a security key with a post-quantum store
-    /// will be unlocked (yb spec 0056 S3).  true: chosen, `keyFile` set.
+    /// How a vault first saved to a security key will be unlocked (yb spec 0056 S3).  true: chosen, `keyFile` set.
     bool askHowUnlocked(QWidget* parent, bool* keyFile)
     {
         QDialog dialog(parent);
@@ -3016,19 +3015,11 @@ bool DatabaseWidget::chooseSaveLocation(QString* location, bool* keyFile)
     }
 
     const auto chosen = DeviceStorage::location(device.id(), name);
-    // A post-quantum store (not on Windows yet) may keep the vault's key
-    // file: ask how the vault will be unlocked.  A legacy store offers only
-    // the master password (yb spec 0056 S3).
+    // Ask how the vault will be unlocked: by a key file kept next to it, or
+    // by a master password (yb spec 0056 S3).
     if (pending) {
-        if (!storage->canUseKeyFile(chosen)) {
-            showMessage(tr("%1 can no longer keep the vault's key file: set a master password (Database settings, "
-                           "Security), then save.")
-                            .arg(device.name()),
-                        MessageWidget::Error);
-            return false;
-        }
         *keyFile = true;
-    } else if (storage->canUseKeyFile(chosen)) {
+    } else {
         if (!askHowUnlocked(this, keyFile)) {
             return false;
         }

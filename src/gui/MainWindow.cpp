@@ -547,14 +547,13 @@ MainWindow::MainWindow()
     connect(m_ui->actionDatabaseNew, SIGNAL(triggered()), m_ui->tabWidget, SLOT(newDatabase()));
     connect(m_ui->actionDatabaseOpen, SIGNAL(triggered()), m_ui->tabWidget, SLOT(openDatabase()));
 
-    // Databases stored on a security key: the PIN, when the device needs it
-    // (the PIV PIN for a legacy store, the FIDO2 PIN for a post-quantum
-    // one), naming the device (yb spec 0056 S2).
+    // Databases stored on a security key: its FIDO2 PIN, when the device needs
+    // it, naming the device (yb spec 0056 S2).
     auto* storage = DeviceStorage::instance();
-    storage->setPinPrompt([this](const QString& device, DeviceStorage::StoreKind kind) {
-        const auto pin = kind == DeviceStorage::StoreKind::PostQuantum ? tr("FIDO2 PIN") : tr("PIV PIN");
+    storage->setPinPrompt([this](const QString& device) {
         bool ok = false;
-        auto entered = QInputDialog::getText(this, pin, tr("%1 of %2:").arg(pin, device), QLineEdit::Password, {}, &ok);
+        auto entered = QInputDialog::getText(
+            this, tr("FIDO2 PIN"), tr("FIDO2 PIN of %1:").arg(device), QLineEdit::Password, {}, &ok);
         return ok ? entered : QString();
     });
     // The recovery copy of a key file kept on a security key (yb spec 0056
@@ -1514,14 +1513,23 @@ void MainWindow::showYubiKeyProgress(const QString& text, bool now)
         return;
     }
     if (!m_yubiKeyProgress) {
-        m_yubiKeyProgress = new QProgressDialog(text, QString(), 0, 0, this);
+        m_yubiKeyProgress = new QProgressDialog(text, tr("Cancel"), 0, 0, this);
         m_yubiKeyProgress->setWindowTitle(tr("Security key"));
         m_yubiKeyProgress->setWindowModality(Qt::ApplicationModal);
-        m_yubiKeyProgress->setCancelButton(nullptr);
+        // The dialog stays until the operation has ended: past its touch, it
+        // completes.
+        disconnect(m_yubiKeyProgress, SIGNAL(canceled()), m_yubiKeyProgress, SLOT(cancel()));
+        connect(m_yubiKeyProgress, &QProgressDialog::canceled, this, [this] {
+            if (m_yubiKeyProgress) {
+                m_yubiKeyProgress->setLabelText(tr("Canceling…"));
+                m_yubiKeyProgress->setProperty("canceling", true);
+            }
+            DeviceStorage::instance()->cancelOperation();
+        });
         m_yubiKeyProgress->setAutoClose(false);
         m_yubiKeyProgress->setAutoReset(false);
         m_yubiKeyProgress->setMinimumDuration(300);
-    } else {
+    } else if (!m_yubiKeyProgress->property("canceling").toBool()) {
         m_yubiKeyProgress->setLabelText(text);
     }
     if (now) {

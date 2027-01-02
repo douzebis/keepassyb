@@ -66,7 +66,7 @@ void TestDeviceAutoSave::init()
     resetDevices();
     auto* storage = DeviceStorage::instance();
     storage->setBackend(std::make_unique<FakeBackend>());
-    storage->setPinPrompt([](const QString&, DeviceStorage::StoreKind) { return Pin; });
+    storage->setPinPrompt([](const QString&) { return Pin; });
     storage->setNotice({});
     storage->clearCache();
     storage->setQuitting(false);
@@ -211,13 +211,13 @@ void TestDeviceAutoSave::testLockAsksWhenAutoSaveOnExitIsOff()
     QCOMPARE(fake->stores, stores + 1);
 }
 
-/// A post-quantum store: the first save unwraps the management key (one
-/// touch), the next ones use the session's cached key (no touch); locking
-/// drops it (yb spec 0056 S5).
+/// The first save unwraps the management key (one touch), the next ones use the session's cached key (no touch);
+/// locking drops it (yb spec 0056 S5).
 void TestDeviceAutoSave::testLockForgetsTheManagementKey()
 {
-    fake->kind = DeviceStorage::StoreKind::PostQuantum;
-    DeviceStorage::instance()->clearCache(); // a reformat, for the caches
+    DeviceStorage::instance()->forgetManagementKey(DeviceId);
+    fake->assertions = 0;
+    fake->forgets = 0;
     const auto stores = fake->stores;
     change("first");
     QTRY_COMPARE_WITH_TIMEOUT(fake->stores, stores + 1, 2000);
@@ -385,14 +385,14 @@ void TestDeviceAutoSave::testPresentationSaveFailureDoesNotStopLock()
 }
 
 /// The wizard asks how the vault will be unlocked only with a security key
-/// whose store can keep a key file: post-quantum (yb spec 0056 S3).
+/// whose store it can use, not a legacy store (yb specs 0056 S3, 0066).
 void TestDeviceAutoSave::testWizardOffersKeyFileDevicesOnly()
 {
-    fake->kind = DeviceStorage::StoreKind::Legacy;
+    fake->legacy = true;
     DeviceStorage::instance()->clearCache();
     QVERIFY(DeviceStorage::instance()->keyFileDevices().isEmpty());
 
-    fake->kind = DeviceStorage::StoreKind::PostQuantum;
+    fake->legacy = false;
     DeviceStorage::instance()->clearCache();
     const auto devices = DeviceStorage::instance()->keyFileDevices();
     QCOMPARE(devices.size(), 1);
@@ -406,7 +406,7 @@ void TestDeviceAutoSave::testWizardOffersKeyFileDevicesOnly()
 /// S3).  The vault opens with the key file read back.
 void TestDeviceAutoSave::testWizardChoiceSavesToTheSecurityKey()
 {
-    fake->kind = DeviceStorage::StoreKind::PostQuantum;
+    DeviceStorage::instance()->forgetManagementKey(DeviceId);
     auto* storage = DeviceStorage::instance();
     storage->clearCache();
     int recoveryPrompts = 0;
@@ -450,7 +450,7 @@ void TestDeviceAutoSave::testWizardChoiceSavesToTheSecurityKey()
 /// not to a file instead.
 void TestDeviceAutoSave::testWizardChoiceNeedsItsSecurityKey()
 {
-    fake->kind = DeviceStorage::StoreKind::PostQuantum;
+    DeviceStorage::instance()->forgetManagementKey(DeviceId);
     auto* storage = DeviceStorage::instance();
     storage->clearCache();
     storage->setRecoveryCopyPrompt([](const QString&, const QByteArray&, const QString&) { return true; });

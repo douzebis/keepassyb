@@ -27,17 +27,21 @@ repository), cited below.
   ("Touch your YubiKey…", "Touch the tip of the eToken…"), and so do a
   vault's tab tooltip, window title and unlock dialog.  `keepassyb-cli`
   opens `yb:` locations too.  (Spec 0056 S2.)
-- **The build:** `KPXC_FEATURE_YUBIBLOB` (on), libyubiblob 0.7 or later
-  through pkg-config.  Sessions open by `<family>/<serial>`
-  (`yubiblob_open_serial`).
+- **No legacy stores:** the stores of older versions of yb, protected by
+  the PIV PIN, are refused, with what to do: get the vaults out with
+  `yb fetch`, then make a new store with `yb format` (see "Moving from a
+  legacy store" below).  One kind of store means one PIN, the FIDO2 PIN.
+  (Spec 0066.)
+- **The build:** `KPXC_FEATURE_YUBIBLOB` (on), libyubiblob 0.8 or later
+  (its C ABI 4) through pkg-config.  Sessions open by `<family>/<serial>`
+  (`yubiblob_session_open`).
 - *Why:* yb keeps blobs in the device's PIV objects, and replaces them
   safely: an interrupted save keeps the previous version (yb invariant
   0001).  (Specs 0030, 0046, 0054.)
 
 ## A vault unlocked by the security key
 
-In a yb store (not a legacy store, which used ECDH; not on Windows yet), a vault may be unlocked by
-the security key alone instead of a master password.  (Spec 0056 S3-S6.)
+A vault may be unlocked by the security key alone instead of a master password.  (Spec 0056 S3-S6.)
 
 - **What is stored:** its KeePass key is a standard KeePassXC key file
   (`.keyx`, format 2.0, made by KeePassXC's own FileKey code), its only
@@ -45,8 +49,7 @@ the security key alone instead of a master password.  (Spec 0056 S3-S6.)
   FIDO2 PIN and a touch read it); the vault `<vault>.kdbx` is stored
   *unencrypted* for yb, as KeePass encrypts it with the key file.  A copy
   of the vault opens in any KeePass client with a copy of its key file.
-- **At creation:** with a security key whose yb store isn't a legacy one
-  connected, the new database wizard's credentials page first asks "How
+- **At creation:** with a security key set up for yb connected, the new database wizard's credentials page first asks "How
   will this vault be unlocked?": "With eToken Fusion 433RFL61" (one
   choice per such key, the first preselected) or "With a master password"
   (the usual password fields, greyed out until chosen).  With the security
@@ -65,7 +68,7 @@ the security key alone instead of a master password.  (Spec 0056 S3-S6.)
   will be unlocked ("With this security key (FIDO2 PIN and a touch)" or
   "With a master password"); the first replaces the master password with
   a key file (the user told), with the same recovery copy and write
-  order.  A legacy store offers only the master password.
+  order.
 - **Opening:** the unlock dialog sees `<vault>.keyx` and asks for the
   FIDO2 PIN ("FIDO2 PIN of eToken Fusion 433RFL61") in the password
   field; one touch reads the key file, the vault is read without FIDO2,
@@ -78,7 +81,7 @@ the security key alone instead of a master password.  (Spec 0056 S3-S6.)
   write of a master-password vault), is kept by libyubiblob (never by
   KeePassYB) and still checked against the card before each write.
   Locking the vault (manually, idle lock, screen lock) or closing it calls
-  `yubiblob_forget_management_key`; quitting closes the sessions.
+  `yubiblob_session_forget_management_key`; quitting closes the sessions.
 - **Database settings, Security:** for a vault unlocked by the security
   key, "Save a recovery copy of the key file…", "New key file" (the new
   key file is written as `<vault>.keyx.new`, then the vault re-encrypted
@@ -86,8 +89,7 @@ the security key alone instead of a master password.  (Spec 0056 S3-S6.)
   step, with the pending key file if need be) and "Unlock with a master
   password instead" (the vault is saved with the password, then
   `<vault>.keyx` deleted; a vault the key file no longer opens is unlocked
-  with its master password).  For a master-password vault in a
-  store (not a legacy one): "Unlock with this security key instead".  Each
+  with its master password).  For a master-password vault: "Unlock with this security key instead".  Each
   action saves the vault at once.
 - **Vault lists** show `*.kdbx` blobs only; `DeviceStorage::removeVault`
   removes a vault, then its key file.
@@ -103,21 +105,33 @@ the security key alone instead of a master password.  (Spec 0056 S3-S6.)
   locked device (blocked PIN, FIDO2 reset) lock the user out of it.  A
   vault an older version stored encrypted is rewritten unencrypted, and
   the user told.
-- **The PIN only to write:** a legacy store's vault opens without the PIN
-  (its signature is checked); in a store (not a legacy one), a KDBX 4 vault
-  opens without the PIN or a touch, as KDBX 4 checks its own integrity
+- **The PIN only to write:** a KDBX 4 vault with a master password opens
+  without the PIN or a touch, as KDBX 4 checks its own integrity
   (an HMAC per block, keyed by the master key).  A KDBX 3.1 vault, whose
   own check is weaker, gets the device's full check.
-- **A locked security key:** a vault in a store (not a legacy one) can still be read with
+- **A locked security key:** an unencrypted vault can still be read with
   its checksum only, after the user agrees; saving then needs a file.
 - **The PIN** is asked at the first operation that needs it, kept until
-  the vault is locked.
-- (Specs 0044, 0046, 0047 S4, 0056.)
+  the vault is locked.  Whether one is needed, libyubiblob says before it
+  sends anything to the key.
+- (Specs 0044, 0046, 0047 S4, 0056, 0066.)
+
+## Moving from a legacy store
+
+Until January 2027, KeePassYB also used yb's legacy stores.  To keep
+using a vault that is in one:
+
+1. Get every blob you need out of it, to files: `yb ls` lists them,
+   `yb fetch Passwords.kdbx` writes one.  Open the copy with KeePassYB and
+   check it before going on.
+2. Make a new store with `yb format`, which erases the old one.
+3. Open the file in KeePassYB, and save it to the security key (Save As).
+4. Keep the file as a backup, or delete it.
 
 ## A slow device
 
-- **One read to open:** a libyubiblob snapshot session per device
-  answers the listing, the store's kind and reads without the PIN.  It is
+- **One read to open:** a libyubiblob session per device answers the
+  listing and reads without the PIN from its copy of the store.  It is
   read again when the "Open" dialog, the unlock dialog and Save As open.
   Unlocking reads nothing more.  *Why:* each read of the store costs time
   on the device.  (Spec 0050 S1.)
@@ -128,7 +142,18 @@ the security key alone instead of a master password.  (Spec 0056 S3-S6.)
   touch, it says what for, naming the device ("Touch your YubiKey to save
   Passwords.kdbx.", "Touch the tip of the eToken to unlock
   Passwords.kdbx."), at once; once the touch is over, it says again what
-  the operation does.  (Specs 0047 S4, 0051 S5, 0056 S2.)
+  the operation does.  With several security keys connected, a first touch
+  may tell this one from the others; the dialog says so.  (Specs 0047 S4,
+  0051 S5, 0056 S2.)
+- **Cancel:** the dialog's button ends the operation while it waits for
+  its turn or for a touch, writing nothing; past the touch, the operation
+  completes.  Quitting does the same to the operation that runs, and then
+  saves as usual.  (Spec 0066.)
+- **Other programs:** yb, a `yb mount`, RustPass and KeePassYB take turns
+  on a security key.  KeePassYB waits at most 90 s, then says that another
+  program is using it.  While KeePassYB has read a key, `yb format` and
+  yb's key commands refuse to run on it: quit KeePassYB first.
+  (Spec 0066.)
 - **No automatic challenge-response scan** in a vault's unlock dialog:
   it would reach the same device; the refresh button still scans.
   (Spec 0047 S5.)
@@ -204,9 +229,9 @@ the security key alone instead of a master password.  (Spec 0056 S3-S6.)
   in nixpkgs, `nix/package.nix` can go to `pkgs/by-name/ke/keepassyb/`
   as it is.
 - **CI** (`.github/workflows/keepassyb.yaml`): Linux (yb's Nix build
-  shell, tests under a virtual X server), macOS (Homebrew), Windows (Qt
-  and vcpkg; legacy stores only), with libyubiblob built from yb at
-  `YB_REV`.  KeePassXC's own workflows run only upstream.
+  shell, tests under a virtual X server) and macOS (Homebrew), with
+  libyubiblob built from yb at `YB_REV`.  Not Windows, where yb has no
+  FIDO2.  KeePassXC's own workflows run only upstream.
 - **CMake** looks for libyubiblob again at each configure, so a build
   directory follows a new libyubiblob.
 - **Tests:** `TestDeviceStorage` and `TestDeviceAutoSave`, on in-memory

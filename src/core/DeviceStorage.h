@@ -44,26 +44,25 @@ class Database;
  * `yb:etoken/433RFL61/Passwords.kdbx`, used wherever KeePassXC uses a file
  * path as an identity.  `<family>/<serial>` names the security key (a
  * YubiKey or a Thales eToken Fusion) unambiguously; it is what DeviceStorage
- * calls a device, and what libyubiblob's `yubiblob_open_serial` takes.  The
+ * calls a device, and what libyubiblob's `yubiblob_session_open` takes.  The
  * old `yubikey:` form is refused with a message (isOldLocation).  A vault's
  * bytes go between the device and memory: no copy on disk.  The security
  * key is reached through libyubiblob (https://github.com/douzebis/yb),
  * which keeps the vault in the device's PIV application and replaces it
  * safely (an interrupted write keeps the previous vault).  yb's store is
- * either legacy (protected by PIV: the PIV PIN) or post-quantum (protected
- * by FIDO2: the FIDO2 PIN and a touch).
+ * protected by FIDO2: the FIDO2 PIN and a touch.  The legacy stores of older
+ * versions of yb, protected by the PIV PIN, are refused with a message that
+ * says how to get the vaults out (yb spec 0066).
  *
  * Vaults are stored unencrypted by yb: a vault is already encrypted by its
  * KeePass key (yb spec 0046).  Its KeePass key is either a master password,
- * or, in a post-quantum store, a key file kept on the security key next to
- * it, `<vault>.keyx`, stored encrypted (yb spec 0056 S3): reading it takes
- * the FIDO2 PIN and one touch, which also unwraps the store's management
- * key, kept by libyubiblob's session until the vault is locked
- * (forgetManagementKey), so that saves take no touch (yb spec 0056 S5).
+ * or a key file kept on the security key next to it, `<vault>.keyx`, stored encrypted (yb spec 0056 S3): reading it
+ * takes the FIDO2 PIN and one touch, which also unwraps the store's management key, kept by libyubiblob's session until
+ * the vault is locked (forgetManagementKey), so that saves take no touch (yb spec 0056 S5).
  *
  * The device is read once per action that needs it fresh (yb spec 0050):
- * libyubiblob's snapshot session per device answers the questions (the
- * listing, the store's kind, reads without the PIN) until `refresh`, which
+ * libyubiblob's session per device answers the questions (the listing, reads
+ * without the PIN) from its copy of the store, until `refresh`, which
  * the "Open from a security key" and unlock dialogs call when they open.  A
  * write reads the store again anyway (under the card lock, yb spec 0048),
  * and a vault's save fails with `Changed`, writing nothing, if the vault
@@ -80,7 +79,7 @@ class DeviceStorage
 {
 public:
     /// Outcomes, as libyubiblob's status codes (yb spec 0039).
-    enum Status
+    enum Status : int
     {
         Ok = 0,
         NotFound = 1,
@@ -96,8 +95,7 @@ public:
         DefaultCredentials = 11,
         InvalidArgument = 12,
         Internal = 13,
-        /// Post-quantum stores (yb spec 0028): a seal or the management key
-        /// does not verify; nothing was returned or written.
+        /// A seal or the management key does not verify; nothing was returned or written.
         Tampered = 14,
         NoTouch = 15,
         /// 3 FIDO2 PIN attempts or fewer left: not tried.
@@ -112,17 +110,21 @@ public:
         /// A write with `ifUnchanged`: the blob changed on the device since
         /// the snapshot; nothing was written (yb spec 0049).
         Changed = 21,
+        /// This machine lacks what yb needs (the PC/SC service, libfido2).
+        Unavailable = 22,
+        /// The PIN is needed and none was given; nothing was sent.
+        PinRequired = 23,
+        /// Canceled (cancelOperation, or the PIN prompt); nothing was
+        /// written.
+        Canceled = 24,
+        /// yb does not support this store on this platform.
+        Unsupported = 25,
+        /// Another program uses the security key; nothing was written.
+        Busy = 26,
         /// KeePassXC built without libyubiblob.
         NotAvailable = -1,
-    };
-
-    /// yb's kind of store, which says which PIN protects it.
-    enum class StoreKind
-    {
-        /// Protected by the device's PIV application: the PIV PIN.
-        Legacy,
-        /// Protected by its FIDO2 application: the FIDO2 PIN and a touch.
-        PostQuantum,
+        /// A legacy store: refused, nothing read.
+        LegacyStore = -2,
     };
 
     /// The kind of security key (libyubiblob's `Device.family`).
@@ -157,20 +159,22 @@ public:
     struct BlobInfo
     {
         QString name;
-        quint32 size = 0;
-        quint32 mtime = 0;
+        quint64 size = 0;
+        qint64 mtime = 0;
         /// Changes with every write of the blob.
-        quint32 generation = 0;
+        quint64 generation = 0;
         bool encrypted = false;
     };
 
     /// The device side: libyubiblob, or a stand-in in tests.  `device` is a
     /// device's id, `<family>/<serial>` (Device::id).  On failure, `error`
     /// says why (for people) and `pinTries`, after a wrong PIN, the tries
-    /// left.
+    /// left.  A device with a legacy store fails every call but `listDevices`
+    /// with `LegacyStore`.  An empty `pin` is no PIN: a call that needs one
+    /// fails with `PinRequired`, before anything is sent to the device.
     ///
-    /// A snapshot per device (yb spec 0049): `list`, `storeKind` and
-    /// `fetchUnencrypted` answer from the store as last read; `refresh`
+    /// A snapshot per device (yb spec 0049): `list` and `fetchUnencrypted`
+    /// answer from the store as last read; `refresh`
     /// reads it again; `store` and `remove` read it under the card lock,
     /// and leave the snapshot up to date.  The session keeps the store's
     /// management key once a FIDO2 assertion unwrapped it (yb spec 0056
@@ -183,15 +187,14 @@ public:
         virtual Status listDevices(QList<Device>* devices, QString* error) = 0;
         virtual Status refresh(const QString& device, QString* error) = 0;
         virtual Status list(const QString& device, QList<BlobInfo>* blobs, QString* error) = 0;
-        virtual Status storeKind(const QString& device, StoreKind* kind, QString* error) = 0;
         virtual Status fetch(const QString& device,
                              const QString& name,
                              const QByteArray& pin,
                              QByteArray* data,
                              QString* error,
                              int* pinTries) = 0;
-        /// An unencrypted blob without any PIN or touch: legacy stores
-        /// check its signature, post-quantum stores its checksum only.
+        /// An unencrypted blob without any PIN or touch: its checksum only
+        /// is checked.
         virtual Status
         fetchUnencrypted(const QString& device, const QString& name, QByteArray* data, QString* error) = 0;
         /// `ifUnchanged`: fail with `Changed`, writing nothing, if the blob
@@ -209,16 +212,24 @@ public:
         /// Drop the session's cached management key (yb spec 0056 S5).
         virtual void forgetManagementKey(const QString& device) = 0;
 
+        /// An operation starts: its calls can be canceled together.
+        virtual void newOperation() = 0;
+        /// End the operation's running call, and its next ones, with
+        /// `Canceled`: before they reach the device, or at a touch.  A call
+        /// past its touch completes.  From any thread.
+        virtual void cancel() = 0;
+
         /// Called (on the calling thread) when the device waits for a touch.
-        std::function<void()> touchNotice;
+        /// `select`: the touch only tells this security key from the others
+        /// connected; another one follows.
+        std::function<void(bool select)> touchNotice;
         /// Called when it no longer waits: touched, refused or timed out.
         std::function<void()> touchedNotice;
     };
 
-    /// Asks the user for the PIN of the security key named `device` (its
-    /// Device::name, e.g. "YubiKey 32283437"): the PIV PIN for a legacy
-    /// store, the FIDO2 PIN for a post-quantum one.  A null string cancels.
-    using PinPrompt = std::function<QString(const QString& device, StoreKind kind)>;
+    /// Asks the user for the FIDO2 PIN of the security key named `device`
+    /// (its Device::name, e.g. "YubiKey 32283437").  A null string cancels.
+    using PinPrompt = std::function<QString(const QString& device)>;
     /// Asks whether to read the vault `blob` of a locked security key
     /// (`reason`) without the device's own check, its checksum only (yb spec
     /// 0044).  `kdbx3`: the vault is KDBX 3.1, whose own integrity check is
@@ -297,8 +308,6 @@ public:
         /// Unlocked by the security key: `<vault>.keyx` is stored next to it
         /// (yb spec 0056 S4).
         bool keyFile = false;
-        /// It may be (post-quantum store, not on Windows yet).
-        bool canUseKeyFile = false;
         /// A `<vault>.passwd` of an earlier KeePassYB is there, not told
         /// yet: KeePassYB says once that it is no longer used (yb spec 0056
         /// S6).
@@ -307,11 +316,9 @@ public:
     VaultStatus vaultStatus(const QString& location);
     /// Whether `<vault>.keyx` is stored next to the vault.
     bool hasKeyFile(const QString& location);
-    /// Whether the vault may be unlocked by the security key: a
-    /// post-quantum store, not on Windows yet (yb spec 0056 Non-goals).
-    bool canUseKeyFile(const QString& location);
-    /// The connected security keys whose store can keep a vault's key file
-    /// (offered by the new-database wizard, yb spec 0056 S3).
+    /// The connected security keys whose store can be read, and so can keep a
+    /// vault and its key file (offered by the new-database wizard, yb spec
+    /// 0056 S3): not those with a legacy store.
     QList<Device> keyFileDevices();
     /// Delete the `<vault>.passwd` of an earlier KeePassYB (with the PIN).
     bool removeObsoletePassword(const QString& location, QString* error);
@@ -368,6 +375,9 @@ public:
     /// the last one ended (yb spec 0051 S1: no save starts during one, nor
     /// right after).
     bool busy() const;
+    /// Cancel the device operation that runs, if any (the progress dialog's
+    /// Cancel): it ends with `Canceled`, unless it is past its touch.
+    void cancelOperation();
     qint64 msSinceLastOperation() const;
 
     void setPin(const QString& device, const QString& pin);
@@ -383,7 +393,8 @@ public:
     void setTouchNotice(TouchNotice notice);
     void setProgress(Progress progress);
     /// KeePassYB is quitting: reads and status questions no longer reach
-    /// the device (writes still do, for a save asked at exit).
+    /// the device (writes still do, for a save asked at exit).  The operation
+    /// that runs is canceled.
     void setQuitting(bool quitting);
     /// Drop cached bytes, and what was told (tests).
     void clearCache();
@@ -408,8 +419,11 @@ private:
         QByteArray keyFile;
     };
 
-    bool pinFor(const QString& device, StoreKind kind, QByteArray* pin, QString* error);
-    bool kindOf(const QString& device, StoreKind* kind, QString* error);
+    bool pinFor(const QString& device, QByteArray* pin, QString* error);
+    /// Run `call(pin, &detail, &tries)`, a call of the device side, with the
+    /// PIN if it is known, and ask for it only if the call needs it.  On
+    /// failure, `error` says why, and a PIN that failed is forgotten.
+    template <typename F> Status withPin(const QString& device, const QString& blob, F call, QString* error);
     bool listing(const QString& device, QList<BlobInfo>* blobs, Status* status, QString* error);
     bool refreshImpl(const QString& device, QString* error);
     /// Run `f` off the GUI thread (the GUI keeps processing events), one
@@ -420,7 +434,6 @@ private:
     bool writeImpl(const QString& location, const QByteArray& data, QString* error, Status* status, bool ifUnchanged);
     QStringList listVaultsImpl(const QString& device, QString* error, Status* status);
     bool hasKeyFileImpl(const QString& location);
-    bool canUseKeyFileImpl(const QString& location);
     bool readKeyFileImpl(const QString& location, const QString& name, QByteArray* keyFile, QString* error);
     bool storeBlob(const QString& device,
                    const QString& name,
@@ -433,11 +446,10 @@ private:
     /// The key file's change that waits for the vault's write, if any.
     void afterVaultWrite(const QString& location);
     bool find(const QString& device, const QString& blob, BlobInfo* info, Status* status, QString* error);
-    bool
-    fetch(const QString& device, const QString& blob, StoreKind kind, QByteArray* data, QString* error, Status* status);
+    Status fetch(const QString& device, const QString& blob, QByteArray* data, QString* error);
     bool
     readUnverified(const QString& device, const QString& blob, const QString& reason, QByteArray* data, QString* error);
-    QString describe(Status status, const QString& detail, const QString& blob, int pinTries, StoreKind kind) const;
+    QString describe(Status status, const QString& detail, const QString& blob = {}, int pinTries = -1) const;
     /// Run `f` on the GUI thread (prompts), blocking the calling thread.
     void onGuiThread(const std::function<void()>& f) const;
     /// Run the prompt `f` on the GUI thread, the progress dialog hidden.
@@ -447,6 +459,8 @@ private:
     /// The operation being timed, if any (operations do not overlap).
     class OpLog* m_op = nullptr;
     std::atomic<int> m_running{0};
+    /// How many operations are nested (under m_mutex).
+    int m_depth = 0;
     /// When the last operation ended (ms since the epoch).
     std::atomic<qint64> m_lastOperationEnd{0};
 

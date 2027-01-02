@@ -48,18 +48,19 @@ namespace fakedevice
         QString serial = QStringLiteral("12345678");
         QString label;
         QHash<QString, QByteArray> blobs;
-        QHash<QString, quint32> generations;
+        QHash<QString, quint64> generations;
         QSet<QString> encrypted;
-        DeviceStorage::StoreKind kind = DeviceStorage::StoreKind::Legacy;
+        /// A legacy store, which KeePassYB refuses.
+        bool legacy = false;
         /// A locked device: every operation with the PIN fails so.
         DeviceStorage::Status locked = DeviceStorage::Ok;
-        quint32 nextGeneration = 1;
+        quint64 nextGeneration = 1;
         int fetches = 0;
         int unverifiedFetches = 0;
         int stores = 0;
         /// Stores asked for, whether they succeed or not.
         int storeAttempts = 0;
-        /// FIDO2 assertions, one touch each (post-quantum stores).
+        /// FIDO2 assertions, one touch each.
         int assertions = 0;
         /// The store's management key, kept by the session once an assertion
         /// unwrapped it (yb spec 0056 S5): an unencrypted blob is then
@@ -75,18 +76,19 @@ namespace fakedevice
         int writeAttempts = 0;
         int failAtWrite = 0;
         int lists = 0;
-        int kinds = 0;
         /// Whole reads of the card: refreshes (and a session's first use).
         int refreshes = 0;
         /// The snapshot (yb spec 0049): the card as last read, or as the
         /// session's own writes left it; empty until the first use.
         bool hasSnapshot = false;
         QHash<QString, QByteArray> snapBlobs;
-        QHash<QString, quint32> snapGenerations;
+        QHash<QString, quint64> snapGenerations;
         QSet<QString> snapEncrypted;
         /// Whether a backend call ran on the GUI (main) thread.
         bool calledOnMainThread = false;
         int pinTries = 3;
+        /// Connected with others: the key is told from them by a touch first.
+        bool selectionTouch = false;
         bool full = false;
 
         QString id() const
@@ -159,10 +161,11 @@ namespace fakedevice
     /// Changed, writing nothing, if the blob changed since the snapshot);
     /// listing needs no PIN; a wrong PIN is WrongPin with the tries left; a
     /// missing blob is NotFound; a store without room is StoreFull and
-    /// writes nothing; post-quantum stores need a FIDO2 assertion (a touch)
-    /// per read with the PIN and per encrypted write, and for other writes
-    /// until the session caches the management key; reads without PIN
-    /// refuse encrypted blobs.
+    /// writes nothing; a FIDO2 assertion (a touch) is needed per read with the
+    /// PIN and per encrypted write, and for other writes until the session
+    /// caches the management key; PinRequired, before anything is sent, when
+    /// one is needed without a PIN; reads without PIN refuse encrypted blobs;
+    /// Canceled, writing nothing, once the operation is canceled.
     class FakeBackend : public DeviceStorage::Backend
     {
     public:
@@ -177,9 +180,9 @@ namespace fakedevice
 
         DeviceStorage::Status refresh(const QString& device, QString* error) override
         {
-            auto* d = find(device, error);
-            if (!d) {
-                return DeviceStorage::NoDevice;
+            FakeDevice* d = nullptr;
+            if (auto status = find(device, &d, error); status != DeviceStorage::Ok) {
+                return status;
             }
             noteThread(d);
             takeSnapshot(d);
@@ -189,9 +192,9 @@ namespace fakedevice
         DeviceStorage::Status
         list(const QString& device, QList<DeviceStorage::BlobInfo>* blobs, QString* error) override
         {
-            auto* d = find(device, error);
-            if (!d) {
-                return DeviceStorage::NoDevice;
+            FakeDevice* d = nullptr;
+            if (auto status = find(device, &d, error); status != DeviceStorage::Ok) {
+                return status;
             }
             ++d->lists;
             noteThread(d);
@@ -199,24 +202,11 @@ namespace fakedevice
             blobs->clear();
             for (auto it = d->snapBlobs.constBegin(); it != d->snapBlobs.constEnd(); ++it) {
                 blobs->append({it.key(),
-                               static_cast<quint32>(it.value().size()),
+                               static_cast<quint64>(it.value().size()),
                                0,
                                d->snapGenerations.value(it.key()),
                                d->snapEncrypted.contains(it.key())});
             }
-            return DeviceStorage::Ok;
-        }
-
-        DeviceStorage::Status storeKind(const QString& device, DeviceStorage::StoreKind* kind, QString* error) override
-        {
-            auto* d = find(device, error);
-            if (!d) {
-                return DeviceStorage::NoDevice;
-            }
-            ++d->kinds;
-            noteThread(d);
-            ensureSnapshot(d);
-            *kind = d->kind;
             return DeviceStorage::Ok;
         }
 
@@ -227,9 +217,9 @@ namespace fakedevice
                                     QString* error,
                                     int* pinTries) override
         {
-            auto* d = find(device, error);
-            if (!d) {
-                return DeviceStorage::NoDevice;
+            FakeDevice* d = nullptr;
+            if (auto status = find(device, &d, error); status != DeviceStorage::Ok) {
+                return status;
             }
             if (auto status = withPin(d, pin, true, error, pinTries); status != DeviceStorage::Ok) {
                 return status;
@@ -248,9 +238,9 @@ namespace fakedevice
         DeviceStorage::Status
         fetchUnencrypted(const QString& device, const QString& name, QByteArray* data, QString* error) override
         {
-            auto* d = find(device, error);
-            if (!d) {
-                return DeviceStorage::NoDevice;
+            FakeDevice* d = nullptr;
+            if (auto status = find(device, &d, error); status != DeviceStorage::Ok) {
+                return status;
             }
             ensureSnapshot(d);
             if (!d->snapBlobs.contains(name)) {
@@ -275,14 +265,17 @@ namespace fakedevice
                                     QString* error,
                                     int* pinTries) override
         {
-            auto* d = find(device, error);
-            if (!d) {
-                return DeviceStorage::NoDevice;
+            FakeDevice* d = nullptr;
+            if (auto status = find(device, &d, error); status != DeviceStorage::Ok) {
+                return status;
             }
-            ++d->storeAttempts;
             // An encrypted blob gets a fresh salt: always an assertion (yb
             // spec 0056 S5).
-            if (auto status = withPin(d, pin, encrypt || !d->cachedKey, error, pinTries); status != DeviceStorage::Ok) {
+            const auto status = withPin(d, pin, encrypt || !d->cachedKey, error, pinTries);
+            if (status != DeviceStorage::PinRequired) {
+                ++d->storeAttempts;
+            }
+            if (status != DeviceStorage::Ok) {
                 return status;
             }
             if (interrupted(d, error)) {
@@ -324,9 +317,9 @@ namespace fakedevice
                                      QString* error,
                                      int* pinTries) override
         {
-            auto* d = find(device, error);
-            if (!d) {
-                return DeviceStorage::NoDevice;
+            FakeDevice* d = nullptr;
+            if (auto status = find(device, &d, error); status != DeviceStorage::Ok) {
+                return status;
             }
             if (auto status = withPin(d, pin, !d->cachedKey, error, pinTries); status != DeviceStorage::Ok) {
                 return status;
@@ -355,14 +348,25 @@ namespace fakedevice
             }
         }
 
-    private:
-        static FakeDevice* find(const QString& device, QString* error)
+        void newOperation() override
         {
-            auto* d = devices.value(device);
-            if (!d) {
+            m_canceled = false;
+        }
+
+        void cancel() override
+        {
+            m_canceled = true;
+        }
+
+    private:
+        static DeviceStorage::Status find(const QString& device, FakeDevice** d, QString* error)
+        {
+            *d = devices.value(device);
+            if (!*d) {
                 *error = "no security key " + device;
+                return DeviceStorage::NoDevice;
             }
-            return d;
+            return (*d)->legacy ? DeviceStorage::LegacyStore : DeviceStorage::Ok;
         }
 
         static void noteThread(FakeDevice* d)
@@ -381,14 +385,29 @@ namespace fakedevice
             return false;
         }
 
-        /// The PIN; in a post-quantum store, `assertion`: a FIDO2 assertion
-        /// (a touch), which unwraps the management key, kept by the session.
+        /// `assertion`: the call needs a FIDO2 assertion (the PIN and a touch),
+        /// which unwraps the management key, kept by the session.
         DeviceStorage::Status
         withPin(FakeDevice* d, const QByteArray& pin, bool assertion, QString* error, int* pinTries)
         {
+            if (assertion && pin.isEmpty()) {
+                *error = "the PIN is needed";
+                return DeviceStorage::PinRequired;
+            }
+            if (m_canceled) {
+                *error = "canceled";
+                return DeviceStorage::Canceled;
+            }
             if (d->locked != DeviceStorage::Ok) {
                 *error = "locked";
                 return d->locked;
+            }
+            if (!assertion) {
+                return DeviceStorage::Ok;
+            }
+            if (d->selectionTouch && !touch(true)) {
+                *error = "canceled";
+                return DeviceStorage::Canceled;
             }
             if (pin != Pin.toUtf8()) {
                 *pinTries = --d->pinTries;
@@ -396,19 +415,28 @@ namespace fakedevice
                 return DeviceStorage::WrongPin;
             }
             d->pinTries = 3;
-            if (d->kind == DeviceStorage::StoreKind::PostQuantum && assertion) {
-                ++d->assertions;
-                d->cachedKey = true;
-                if (touchNotice) {
-                    touchNotice();
-                }
-                // Touched at once.
-                if (touchedNotice) {
-                    touchedNotice();
-                }
+            if (!touch(false)) {
+                *error = "canceled";
+                return DeviceStorage::Canceled;
             }
+            ++d->assertions;
+            d->cachedKey = true;
             return DeviceStorage::Ok;
         }
+
+        /// A touch, given at once, unless the operation is canceled meanwhile.
+        bool touch(bool select)
+        {
+            if (touchNotice) {
+                touchNotice(select);
+            }
+            if (touchedNotice) {
+                touchedNotice();
+            }
+            return !m_canceled;
+        }
+
+        std::atomic<bool> m_canceled{false};
     };
 
     inline QSharedPointer<CompositeKey> key()

@@ -42,9 +42,11 @@ private slots:
     void testWrongPin();
     void testListVaults();
     void testEncryptedVaultIsRewrittenUnencrypted();
-    void testPostQuantumAsksFido2PinAndTouch();
+    void testSavingAsksForThePinAndATouch();
     void testLockedYubiKeyFallback();
-    void testLegacyVaultOpensWithLockedYubiKey();
+    void testLegacyStoreIsRefused();
+    void testCanceledSaveWritesNothing();
+    void testSelectionTouchIsAnnounced();
     void testOneReadToOpen();
     void testSnapshotUntilRefresh();
     void testSaveIsOneStoreCall();

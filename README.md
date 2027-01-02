@@ -20,17 +20,12 @@ KeePassXC.**
   the previous version.
 - **The database is stored unencrypted by yb**, as it is already encrypted
   by its master password.  So a locked YubiKey never locks you out of your
-  passwords:
-  - **Legacy stores** (yb's PIV store): the database opens without the
-    YubiKey's PIN, which is needed only to save.
-  - **Stores** (yb's current kind, protected by the security key's FIDO2 application): a KDBX 4 database opens
-    without the FIDO2 PIN or a touch, which are needed only to save (KDBX 4
-    checks its own integrity); a KDBX 3.1 one needs them to open too.  If
-    the YubiKey is locked (blocked PIN, FIDO2 reset…), KeePassYB offers to
-    open the database anyway, without the YubiKey's own integrity check;
-    your master password still protects it.
-- **A vault unlocked by the security key** (stores, not legacy ones; not on
-  Windows yet): a key file kept on the security key, encrypted, replaces
+  passwords: a KDBX 4 database opens without the FIDO2 PIN or a touch, which
+  are needed only to save (KDBX 4 checks its own integrity); a KDBX 3.1 one
+  needs them to open too.  If the YubiKey is locked (blocked PIN, FIDO2 reset…), KeePassYB offers to
+  open the database anyway, without the YubiKey's own integrity check; your
+  master password still protects it.
+- **A vault unlocked by the security key:** a key file kept on the security key, encrypted, replaces
   the master password.  The FIDO2 PIN and one touch open the vault; saves
   need no touch while it is unlocked.  You keep a recovery copy of the key
   file.  Works with YubiKeys and Thales eToken Fusion tokens.  See
@@ -54,11 +49,12 @@ switched off:
 Releases are on the [releases page](https://github.com/douzebis/keepassyb/releases):
 
 - a Linux AppImage;
-- a Windows zip;
 - a macOS disk image (Apple Silicon, unsigned).
 
-On Windows, only yb's legacy stores are supported for now.  Set up the
-YubiKey with yb first (`yb format`).
+Windows isn't supported for now.  Set up the YubiKey with yb first
+(`yb format`).  A YubiKey set up with an older version of yb may have a
+legacy store, which KeePassYB no longer uses: see "Moving from a legacy
+store" in [KEEPASSYB.md](KEEPASSYB.md).
 
 ## Build
 
@@ -74,7 +70,7 @@ ninja -C build
 ```
 
 Without Nix, install KeePassXC's build dependencies
-([INSTALL.md](INSTALL.md)), then libyubiblob 0.3 or later (`cargo cinstall
+([INSTALL.md](INSTALL.md)), then libyubiblob 0.8 or later (`cargo cinstall
 -p yubiblob` in yb's `rust/` directory).
 
 ## Branches and versions

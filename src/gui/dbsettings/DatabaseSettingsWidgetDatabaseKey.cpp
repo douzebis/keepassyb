@@ -113,12 +113,10 @@ void DatabaseSettingsWidgetDatabaseKey::loadSettings(QSharedPointer<Database> db
 }
 
 /**
- * KeePassYB, a vault on a security key with a post-quantum store (yb spec
- * 0056 S6).  Unlocked by the security key: save a recovery copy of its key
- * file again, make a new key file, or switch to a master password; the key
- * editors are hidden, as the key file kept on the device is the vault's
- * only key.  Unlocked by a master password: switch to the security key.
- * Each action saves the vault at once.
+ * KeePassYB, a vault on a security key (yb spec 0056 S6).  Unlocked by the security key: save a recovery copy of its
+ * key file again, make a new key file, or switch to a master password; the key editors are hidden, as the key file kept
+ * on the device is the vault's only key.  Unlocked by a master password: switch to the security key. Each action saves
+ * the vault at once.
  */
 void DatabaseSettingsWidgetDatabaseKey::setUpSecurityKey()
 {
@@ -130,10 +128,6 @@ void DatabaseSettingsWidgetDatabaseKey::setUpSecurityKey()
     }
     auto* storage = DeviceStorage::instance();
     const bool keyFile = storage->hasKeyFile(location);
-    if (!keyFile && !storage->canUseKeyFile(location)) {
-        // A legacy store: the master password only.
-        return;
-    }
 
     auto* box = new QGroupBox(tr("Security key"), this);
     auto* layout = new QVBoxLayout(box);

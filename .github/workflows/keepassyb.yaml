@@ -6,14 +6,13 @@
 # License.
 
 # KeePassYB's CI (yb spec 0046 S6): build and test on Linux and macOS,
-# with libyubiblob built from yb's source at YB_REV (0.7 or later: snapshot
-# sessions, IF_UNCHANGED, the end of a touch; yb specs 0048 to 0051).
+# with libyubiblob built from yb's source at YB_REV (0.8 or later: the C ABI
+# 4, yb spec 0066).
 #
 # - Linux: yb's build shell (Nix, contrib/keepassxc/shell.nix), as on a
 #   developer's machine; the tests under a virtual X server.
 # - macOS: Homebrew's Qt and libraries.
-# - Not Windows, for now: yb has no FIDO2 there (only legacy stores), and
-#   Windows isn't supported (yb spec 0043, paused 2026-12-22).
+# - Not Windows, for now: yb has no FIDO2 there (yb spec 0043, paused 2026-12-22).
 
 name: KeePassYB CI
 
@@ -29,7 +28,7 @@ permissions:
 
 env:
   # yb's commit providing libyubiblob and the build shell; bumped with yb.
-  YB_REV: b62ad0428ef404e003819fe7e1fd64ff7e01227e # v0.9.0
+  YB_REV: f1a7229a60e1b7d325d79946172c69d8d5cae328 # 0.10.0-dev
   # The Nix build's Rust, as yb's own CI uses.
   RUST_TOOLCHAIN: "1.98.1"
   CARGO_C_VERSION: "0.10.22"
@@ -77,6 +76,7 @@ jobs:
       - name: Build libyubiblob
         run: |
           curl -fsSL -o cargo-c.zip "https://github.com/lu-zero/cargo-c/releases/download/v$CARGO_C_VERSION/cargo-c-macos.zip"
+          mkdir -p "$HOME/.cargo/bin"
           unzip -q -o cargo-c.zip -d "$HOME/.cargo/bin"
           cargo cinstall --locked --release --manifest-path yb/rust/Cargo.toml -p yubiblob \
             --prefix "$HOME/yubiblob" --libdir lib

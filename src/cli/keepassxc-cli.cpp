@@ -102,10 +102,8 @@ int main(int argc, char** argv)
     // Databases on a security key (`yb:<family>/<serial>/<vault>.kdbx`,
     // through yb, spec 0056 S1): the PIN is read from standard input when
     // first needed.
-    DeviceStorage::instance()->setPinPrompt([](const QString& device, DeviceStorage::StoreKind kind) {
-        const auto pin =
-            kind == DeviceStorage::StoreKind::PostQuantum ? QObject::tr("FIDO2 PIN") : QObject::tr("PIV PIN");
-        Utils::STDERR << QObject::tr("%1 of %2: ").arg(pin, device) << Qt::flush;
+    DeviceStorage::instance()->setPinPrompt([](const QString& device) {
+        Utils::STDERR << QObject::tr("FIDO2 PIN of %1: ").arg(device) << Qt::flush;
         return Utils::getPassword();
     });
     DeviceStorage::instance()->setTouchNotice(
